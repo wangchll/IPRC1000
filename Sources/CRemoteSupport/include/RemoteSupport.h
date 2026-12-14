@@ -25,6 +25,7 @@ typedef struct {
     uint64_t envelopes, frames, dropped;
     uint16_t handle, interrupt_cid;
     int error, authorization_submitted;
+    uint8_t sniff;
 } IPRCNativeCaptureStats;
 
 /* System XPC backend; no Apple executable/framework or raw packet persistence.

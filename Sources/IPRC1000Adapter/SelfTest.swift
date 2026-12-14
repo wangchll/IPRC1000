@@ -7,6 +7,23 @@ import IOKit.hid
 enum SelfTest {
     static func run() -> Bool {
         var failures: [String] = []
+        if case .sniff(true) = CaptureMessage.parse("L 1"),
+           case .sniff(false) = CaptureMessage.parse("L 0"),
+           CaptureMessage.parse("L 2") == nil {} else { failures.append("target link modes") }
+        var link = VoiceLinkWindow()
+        let down: [UInt8] = [1, 0, 0, 0x10, 0, 0, 0, 0, 0]
+        let up: [UInt8] = [1, 0, 0, 0x0C, 0, 0, 0, 0, 0]
+        link.update(up, now: 1)
+        check(!link.active(at: 1), "ordinary keys do not wake the link", into: &failures)
+        link.update(down, now: 2)
+        link.update([1,0,0,1,0,0,0,0,0], now: 3)
+        check(link.held && link.active(at: 6), "ignore HID error during voice", into: &failures)
+        link.update(up, now: 7)
+        link.update(up, now: 7.8)
+        check(!link.held && link.active(at: 7.9) && !link.active(at: 8), "bounded tail", into: &failures)
+        link.update(down, now: 10)
+        link.update(down, now: 129)
+        check(!link.active(at: 130), "stuck mic watchdog", into: &failures)
         var warmup = VoiceWarmup()
         do {
             let first = try warmup.append([1, 2])

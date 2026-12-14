@@ -51,6 +51,31 @@ static void fragments(IPRCNativeFilter linked,const uint8_t *pdu) {
     assert(f.voice_used==0 && f.voice_pdu[4]==0);
     assert(!fragment(&f,3,0x21,1,pdu+100,557,1));
 }
+static void check_link_modes(IPRCNativeFilter f) {
+    uint8_t r[32], mode[8] = {0x14, 6, 0, 0x22, 0, 2, 40, 0};
+    assert(f.handle == 0x21 && !f.sniff);
+    iprc_native_filter_feed(&f, r, record(r, 1, mode, 8, 1));
+    assert(!f.sniff); // a different HID
+    mode[3] = 0x21;
+    mode[2] = 1;
+    iprc_native_filter_feed(&f, r, record(r, 1, mode, 8, 1));
+    assert(!f.sniff); // failed change
+    mode[2] = 0;
+    iprc_native_filter_feed(&f, r, record(r, 1, mode, 7, 1));
+    assert(!f.sniff); // truncated
+    iprc_native_filter_feed(&f, r, record(r, 1, mode, 8, 0));
+    assert(f.sniff);
+    mode[5] = 0;
+    iprc_native_filter_feed(&f, r, record(r, 1, mode, 8, 1));
+    assert(!f.sniff); // active
+    mode[5] = 2;
+    iprc_native_filter_feed(&f, r, record(r, 1, mode, 8, 1));
+    assert(f.sniff);
+    uint8_t disconnect[6] = {5, 4, 0, 0x21, 0, 0x13};
+    iprc_native_filter_feed(&f, r, record(r, 1, disconnect, 6, 1));
+    assert(!f.sniff && f.handle == UINT16_MAX);
+}
+
 int main(void) {
     uint8_t address[6] = {0xaa,0xbb,0xcc,0xdd,0xee,0xff};IPRCNativeFilter f;
     iprc_native_filter_init(&f, address);
@@ -66,6 +91,14 @@ int main(void) {
     response[4]=0;n=signal_record(r,3,3,6,response,8);iprc_native_filter_feed(&f,r,n);assert(f.interrupt_cid==0);
     n=signal_record(r,3,3,7,response,8);iprc_native_filter_feed(&f,r,n);
     assert(f.interrupt_cid==0x41);
+    check_link_modes(f);
+    // A 657-byte L2CAP PDU delivered as 38 x 17 bytes plus 11 bytes.
+    for (size_t off = 0; off < 657; off += 17) {
+        size_t count = 657 - off < 17 ? 657 - off : 17;
+        const uint8_t *voice = fragment(&f, 3, 0x21, off ? 1 : 2, acl + 4 + off, count, 1);
+        if (off + count == 657) assert(voice && !memcmp(voice, acl + 9, 652));
+        else assert(!voice);
+    }
     fragments(f,acl+4);
     for(int little=0;little<2;little++){
         n=record(r,3,acl,sizeof(acl),little);const uint8_t *voice=iprc_native_filter_feed(&f,r,n);

@@ -7,6 +7,7 @@ typedef struct { uint16_t source; uint8_t valid; } IPRCChannelRequest;
 typedef struct {
     uint8_t address[6];
     uint16_t handle, interrupt_cid;
+    uint8_t sniff;
     IPRCChannelRequest requests[2][256];
     uint8_t voice_pdu[657];
     size_t voice_used;

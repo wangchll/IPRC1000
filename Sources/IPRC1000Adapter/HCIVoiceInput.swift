@@ -62,9 +62,11 @@ enum CaptureFailure {
 
 /// Wire messages contain only target reports; raw HCI lines never leave the helper.
 enum CaptureMessage {
-    case ready, audioReset, audioMode(Bool), isolation(Bool), keyboard([UInt8]), voice([UInt8], UInt16), status(String), failure(String)
+    case sniff(Bool), ready, audioReset, audioMode(Bool), isolation(Bool), keyboard([UInt8]), voice([UInt8], UInt16), status(String), failure(String)
     static func parse(_ line: String) -> CaptureMessage? {
         if line.hasPrefix("ERROR "), line.count < 1024 { return .failure(String(line.dropFirst(6))) }
+        if line == "L 1" { return .sniff(true) }
+        if line == "L 0" { return .sniff(false) }
         if line == "A 0" { return .audioReset }
         if line == "M 1" { return .audioMode(true) }
         if line == "M 0" { return .audioMode(false) }
@@ -113,6 +115,8 @@ final class HCIVoiceInput {
     private var handle: UInt16?
     private var frames = 0
     private var keyboardReports = 0
+    private let linkActivity = VoiceLinkActivity()
+    private var target: IOBluetoothDevice?
 
     func start(audio: Bool = true) {
         guard !isRunning else {
@@ -125,6 +129,7 @@ final class HCIVoiceInput {
               TargetRemote.normalizedAddress(address).count == 12, let executable = Bundle.main.executablePath else {
             onStatus("需要唯一已配对的 IPRC1000", false); return
         }
+        target = targets.first
         let targetAddress = TargetRemote.normalizedAddress(address)
         generation += 1
         let session = generation
@@ -154,6 +159,8 @@ final class HCIVoiceInput {
     }
 
     func stop() {
+        linkActivity.stop()
+        target = nil
         if descriptor >= 0 { Self.logger.notice("foreground closing temporary capture connection") }
         generation += 1
         timer?.invalidate(); timer = nil
@@ -194,6 +201,7 @@ final class HCIVoiceInput {
     }
 
     func stopAudio() {
+        linkActivity.stop()
         wantsAudio = false
         wantsScopedAudio = false
         if descriptor >= 0 { _ = send(.stopAudio) }
@@ -228,12 +236,15 @@ final class HCIVoiceInput {
             pending.removeSubrange(...end)
             guard let message = CaptureMessage.parse(line) else { continue }
             switch message {
+            case .sniff(let active):
+                if isolated && audioEnabled { linkActivity.sniff = active }
             case .audioMode(let enabled):
                 audioEnabled = enabled
                 onAudioMode(enabled)
-                if !enabled { handle = nil; onAudioAvailable(false) }
+                if !enabled { linkActivity.stop(); handle = nil; onAudioAvailable(false) }
                 publishDiagnostics()
             case .audioReset:
+                linkActivity.stop()
                 handle = nil
                 onAudioAvailable(false)
                 if isolated { onIsolation(false); onIsolation(true) }
@@ -242,6 +253,7 @@ final class HCIVoiceInput {
                 if wantsScopedAudio { _ = send(.startScopedAudio); wantsScopedAudio = false }
                 else if wantsAudio { startAudio() }
             case .isolation(let ready):
+                if !ready { linkActivity.stop() }
                 isolated = ready; handle = nil
                 onIsolation(ready)
                 if !ready { onAudioAvailable(false) }
@@ -249,6 +261,7 @@ final class HCIVoiceInput {
             case .keyboard(let report):
                 if isolated {
                     keyboardReports += 1
+                    if audioEnabled, let target { linkActivity.keyboard(report, target: target) }
                     onKeyboard(report)
                     publishDiagnostics()
                 }

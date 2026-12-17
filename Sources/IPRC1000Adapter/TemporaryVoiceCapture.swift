@@ -23,7 +23,9 @@ enum TemporaryVoiceCapture {
         var failures = 0
         var audioRequested = false
         var traceLease: ScopedHCITraceLease?
+        var publishedSniff = false
         func stopAudio() {
+            publishedSniff = false
             if let capture { iprc_native_capture_destroy(capture) }
             capture = nil
         }
@@ -43,7 +45,7 @@ enum TemporaryVoiceCapture {
         keys.onIsolation = { ready in
             isolated = ready
             logger.notice("target HID isolation=\(ready, privacy: .public)")
-            if !ready { heldReport = [] }
+            if !ready { heldReport = []; publishedSniff = false; microphoneHeld = false }
             send(ready ? "I 1" : "I 0")
         }
         keys.onStatus = { message, _ in send("S " + message.replacingOccurrences(of: "\n", with: " ")) }
@@ -151,10 +153,16 @@ enum TemporaryVoiceCapture {
                     send("F \(handle) " + Data(report).base64EncodedString())
                 }
                 let now = ProcessInfo.processInfo.systemUptime
+                var stats = IPRCNativeCaptureStats()
+                if isolated || now >= nextDiagnostics {
+                    iprc_native_capture_stats(capture, &stats)
+                }
+                if isolated && publishedSniff != (stats.sniff != 0) {
+                    publishedSniff = stats.sniff != 0
+                    send(publishedSniff ? "L 1" : "L 0")
+                }
                 if now >= nextDiagnostics {
                     nextDiagnostics = now + 1
-                    var stats = IPRCNativeCaptureStats()
-                    iprc_native_capture_stats(capture, &stats)
                     let diagnostics = "authSent=\(stats.authorization_submitted) envelopes=\(stats.envelopes) f7=\(stats.frames) dropped=\(stats.dropped) handle=\(stats.handle) cid=\(stats.interrupt_cid) error=\(stats.error) isolated=\(isolated)"
                     if diagnostics != lastDiagnostics {
                         lastDiagnostics = diagnostics

@@ -113,6 +113,7 @@ int iprc_native_capture_create(const char *address, IPRCNativeCaptureRef *captur
             s->head = s->count = 0;
         }
         s->stats.handle = s->filter.handle;
+        s->stats.sniff = s->filter.sniff;
         s->stats.interrupt_cid = s->filter.interrupt_cid;
         if (!report) return;
         s->stats.frames++;

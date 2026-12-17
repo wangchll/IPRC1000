@@ -14,6 +14,7 @@ static void clear_voice(IPRCNativeFilter *f) {
 static void clear_link(IPRCNativeFilter *f) {
     f->handle = UINT16_MAX;
     f->interrupt_cid = 0;
+    f->sniff = 0;
     memset(f->requests, 0, sizeof(f->requests));
     clear_voice(f);
 }
@@ -66,6 +67,10 @@ const uint8_t *iprc_native_filter_feed(IPRCNativeFilter *f, const uint8_t *data,
                 clear_link(f);
                 if (target) f->handle = handle;
             }
+        } else if (n == 8 && p[0] == 0x14 && p[1] == 6 && p[2] == 0 &&
+                   f->handle != UINT16_MAX && le16(p + 3) == f->handle && p[5] <= 3) {
+            // HCI Mode Change. Never infer the remote's mode from another HID.
+            f->sniff = p[5] == 2;
         } else if (n == 6 && p[0] == 5 && p[1] == 4 && p[2] == 0 && (le16(p + 3) & 0xfff) == f->handle) {
             clear_link(f);
         }

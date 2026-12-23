@@ -3,6 +3,15 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <CoreGraphics/CoreGraphics.h>
+
+/* Zero means that this event has no attributable HID sender. */
+int iprc_service_probe(void);
+int iprc_service_open(const char *address, int *descriptor);
+int iprc_service_run(int (*capture)(const char *, int));
+
+int iprc_event_sender_available(void);
+uint64_t iprc_event_sender_id(CGEventRef event);
 
 typedef void *IPRCSBCDecoderRef;
 

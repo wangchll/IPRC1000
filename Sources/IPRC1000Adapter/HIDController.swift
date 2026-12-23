@@ -90,6 +90,7 @@ final class HIDController: @unchecked Sendable {
     var onStatus: @Sendable (String, Bool) -> Void = { _, _ in }
     var onKey: @Sendable (RemoteKey) -> Void = { _ in }
     var onKeyRepeat: @Sendable (RemoteKey) -> Void = { _ in }
+    var onReset: @Sendable () -> Void = {}
     var onKeyUp: @Sendable (RemoteKey) -> Void = { _ in }
 
     var onKeyboardReport: @Sendable ([UInt8]) -> Void = { _ in }
@@ -306,6 +307,7 @@ final class HIDController: @unchecked Sendable {
     }
 
     private func releasePressedKeys() {
+        onReset()
         let held = pressed
         pressed.removeAll()
         for usage in held where usage != 0x0C {

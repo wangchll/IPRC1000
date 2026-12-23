@@ -1,0 +1,13 @@
+<installer-gui-script minSpecVersion="2">
+  <title>IPRC1000 Adapter</title>
+  <welcome file="welcome.html" mime-type="text/html"/>
+  <options customize="always" hostArchitectures="arm64,x86_64" rootVolumeOnly="true"/>
+  <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+  <allowed-os-versions><os-version min="14.0"/></allowed-os-versions>
+  <choices-outline><line choice="app"/><line choice="mic"/></choices-outline>
+  <choice id="app" title="IPRC1000 Adapter" enabled="false" start_selected="true" description="请先退出旧版应用。包含按键映射与 macOS 本机语音识别。"><pkg-ref id="local.iprc1000.app.pkg"/></choice>
+  <choice id="mic" title="IPRC1000 Mic 虚拟麦克风" start_selected="true" description="微信语音需要此组件或已有的 BlackHole 2ch。安装或修复驱动会短暂中断系统音频。"><pkg-ref id="local.iprc1000.mic.pkg"/></choice>
+  <pkg-ref id="local.iprc1000.app.pkg">app.pkg</pkg-ref>
+  <pkg-ref id="local.iprc1000.app.pkg"><must-close><app id="local.iprc1000.adapter"/></must-close></pkg-ref>
+  <pkg-ref id="local.iprc1000.mic.pkg">mic.pkg</pkg-ref>
+</installer-gui-script>

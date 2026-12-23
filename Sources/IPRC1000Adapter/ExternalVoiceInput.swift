@@ -7,9 +7,14 @@ import os
 enum VoiceInputProvider: String, CaseIterable, Identifiable {
     case systemSpeech
     case externalIME
+    case microphoneOnly
     var id: String { rawValue }
     var title: String {
-        self == .systemSpeech ? "macOS 本机识别 → 光标输入" : "外部语音输入法（微信等）"
+        switch self {
+        case .systemSpeech: "macOS 本机识别 → 光标输入"
+        case .externalIME: "外部语音输入法（微信等）"
+        case .microphoneOnly: "仅虚拟麦克风 · 通话或录音"
+        }
     }
 }
 
@@ -53,6 +58,15 @@ final class ExternalVoiceInput {
         }
         pressGeneration += 1
         receivedSamplesInPress = false
+        let currentPress = pressGeneration
+        for limit in [6.0, 120.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + limit) { [weak self] in
+                guard let self, self.active, self.pressGeneration == currentPress,
+                      limit == 120 || !self.receivedSamplesInPress else { return }
+                self.stop()
+                self.onStatus("语音等待超时，已释放快捷键并尝试恢复麦克风")
+            }
+        }
         if helper != nil || pendingShortcut != nil {
             if finishing || helper == nil {
                 pendingShortcut = (shortcut, toggle)
@@ -70,10 +84,10 @@ final class ExternalVoiceInput {
         if shortcut.isFunctionOnly, !selectWeType() {
             return "无法选中微信输入源；请先在系统中启用微信输入法"
         }
-        guard let device = BlackHoleOutput.findDevice(named: "BlackHole 2ch"),
+        guard let device = BlackHoleOutput.preferredDevice()?.id,
               let current = defaultInput(), setDefaultInput(device) else {
             restoreInput()
-            return "无法将外部输入法麦克风切换到 BlackHole 2ch"
+            return "无法将外部输入法麦克风切换到虚拟麦克风"
         }
         if previousInput == nil { previousInput = current }
         blackHole = device
@@ -97,7 +111,7 @@ final class ExternalVoiceInput {
             KeyEmitter.emit(shortcut)
             self.shortcutSent = true
         }
-        return "流式输入中：BlackHole 2ch → 微信语音；结束后恢复默认麦克风"
+        return "流式输入中：虚拟麦克风 → 微信语音；结束后恢复默认麦克风"
     }
 
     func finish() {
@@ -129,8 +143,12 @@ final class ExternalVoiceInput {
     }
 
     func remoteReleased() {
-        guard helper != nil else { return }
+        guard active else { return }
         let press = pressGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.pressGeneration == press, self.active, !self.finishing else { return }
+            self.finish()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self, self.pressGeneration == press, !self.receivedSamplesInPress else { return }
             self.finish()
@@ -138,6 +156,7 @@ final class ExternalVoiceInput {
     }
 
     func stop() {
+        pressGeneration += 1
         pendingShortcut = nil
         pendingSamples.removeAll()
         pendingFinished = false
@@ -214,11 +233,13 @@ final class ExternalVoiceInput {
             return "缺少微信流式组件，请重新安装应用"
         }
         let audioOnly = executable == bundled
+        guard let route = BlackHoleOutput.preferredDevice() else { return "未检测到虚拟麦克风" }
         if audioOnly {
-            guard selectWeType(), let device = BlackHoleOutput.findDevice(named: "BlackHole 2ch"),
+            let device = route.id
+            guard selectWeType(),
                   let current = defaultInput(), setDefaultInput(device) else {
                 restoreInput()
-                return "无法准备微信输入源或 BlackHole 麦克风"
+                return "无法准备微信输入源或 虚拟麦克风"
             }
             if previousInput == nil { previousInput = current }
             blackHole = device
@@ -228,6 +249,13 @@ final class ExternalVoiceInput {
         let errors = Pipe()
         let output = Pipe()
         process.executableURL = executable
+        if audioOnly {
+            var environment = ProcessInfo.processInfo.environment
+            environment["IPRC1000_OUTPUT_UID"] = route.uid
+            process.environment = environment
+        } else if route.uid != "BlackHole2ch_UID" {
+            return "请安装带有微信语音组件的完整应用"
+        }
         process.arguments = audioOnly ? ["--stream", "--audio-only"] : ["--stream"]
         process.standardInput = input
         process.standardOutput = output
@@ -249,12 +277,14 @@ final class ExternalVoiceInput {
                         self.onStatus("无法在微信之前拦截遥控器按键，已停止语音并恢复现场")
                         return
                     }
-                    let delay = self.helperFnHeld ? 0.0 : 0.35
+                    // Fn delivery does not mean the IME has opened its input.
+                    // Keep the prefix buffered through the cold capture startup.
+                    let delay = self.helperFnHeld ? 0.0 : 1.0
                     if !self.helperFnHeld {
                         KeyEmitter.emit(.modifierOnly([.function]))
                         self.helperFnHeld = true
                     }
-                    Self.logger.notice("helper ready; Fn held; retaining PCM during IME warmup")
+                    Self.logger.notice("helper ready; Fn held; retaining PCM during IME warmup delay=\(delay, privacy: .public)")
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                         guard self.helper === process, !self.helperCancelled,
                               let buffered = self.warmup.release() else { return }
@@ -370,16 +400,22 @@ final class ExternalVoiceInput {
         (TISCreateInputSourceList(nil, false).takeRetainedValue() as NSArray).map { $0 as! TISInputSource }
     }
 
+    static var weTypeEnabled: Bool { enabledWeType != nil }
+
+    private static var enabledWeType: TISInputSource? {
+        sources().first { source in
+            guard sourceID(source)?.hasPrefix(weTypePrefix) == true,
+                  let enabled = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled),
+                  let selectable = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelectCapable) else { return false }
+            return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(enabled).takeUnretainedValue())
+                && CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(selectable).takeUnretainedValue())
+        }
+    }
+
     private func selectWeType() -> Bool {
         let current = Self.sourceID(TISCopyCurrentKeyboardInputSource().takeRetainedValue())
         if current?.hasPrefix(Self.weTypePrefix) == true { return true }
-        guard let source = Self.sources().first(where: {
-            guard Self.sourceID($0)?.hasPrefix(Self.weTypePrefix) == true,
-                  let enabled = TISGetInputSourceProperty($0, kTISPropertyInputSourceIsEnabled),
-                  let selectable = TISGetInputSourceProperty($0, kTISPropertyInputSourceIsSelectCapable) else { return false }
-            return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(enabled).takeUnretainedValue())
-                && CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(selectable).takeUnretainedValue())
-        }),
+        guard let source = Self.enabledWeType,
               TISSelectInputSource(source) == noErr else { return false }
         if previousSource == nil { previousSource = current }
         return true

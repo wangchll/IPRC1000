@@ -46,3 +46,13 @@ Copyright and other rights in the source photograph remain with their
 respective owner. `App/Assets/IPRC1000-Remote.png`, and portions of screenshots
 that reproduce that photograph, are not licensed under the project's MIT
 License.
+
+## IPRC1000 Mic
+
+The optional standalone HAL bundle is built from BlackHole v0.7.3,
+Copyright © 2019–2026 Existential Audio Inc., GPL v3.
+Upstream https://github.com/ExistentialAudio/BlackHole at fd80bb03a7e64de91f95698acff67168d28ab195.
+Vendor/Source/BlackHole-0.7.3.tar.gz contains the upstream driver source,
+resources and license. scripts/build-mic.sh sets the device names, UID,
+bundle and factory identifiers and builds both architectures. Both files
+are included in the application Resources in the full installer.

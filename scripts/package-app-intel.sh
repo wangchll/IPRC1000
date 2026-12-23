@@ -10,7 +10,7 @@ case "$variant" in
     ''|Local|GitHub-AdHoc) ;;
     *) print -u2 'IPRC1000_PACKAGE_VARIANT must be Local or GitHub-AdHoc'; exit 64 ;;
 esac
-app="$root_dir/dist/IPRC1000 Adapter Intel${variant:+ $variant}.app"
+app="${IPRC1000_OUTPUT_DIR:-$root_dir/dist}/IPRC1000 Adapter Intel${variant:+ $variant}.app"
 sign_identity=${IPRC1000_CODE_SIGN_IDENTITY:--}
 if [[ "$variant" == GitHub-AdHoc && "$sign_identity" != - ]] || [[ "$variant" == Local && "$sign_identity" == - ]]; then
     print -u2 'GitHub-AdHoc requires ad-hoc signing; Local requires IPRC1000_CODE_SIGN_IDENTITY'
@@ -44,6 +44,8 @@ cp "$root_dir/LICENSE" "$app/Contents/Resources/LICENSE"
 cp "$root_dir/Vendor/Source/sbc-2.2.tar.xz" "$app/Contents/Resources/sbc-2.2.tar.xz"
 cp "$root_dir/App/Assets/IPRC1000.icns" "$app/Contents/Resources/IPRC1000.icns"
 cp "$root_dir/App/Assets/IPRC1000-Remote.png" "$app/Contents/Resources/IPRC1000-Remote.png"
+mkdir -p "$app/Contents/Library/LaunchDaemons"
+cp "$root_dir/App/local.iprc1000.capture.plist" "$app/Contents/Library/LaunchDaemons/"
 cp "$root_dir/App/Info.plist" "$app/Contents/Info.plist"
 cp "$root_dir/App/VoiceInputTest.html" "$app/Contents/Resources/VoiceInputTest.html"
 helper="$app/Contents/Resources/WeChatInputHelper.app/Contents"

@@ -41,6 +41,7 @@ import Darwin
 import IOBluetooth
 import os
 import Security
+import ServiceManagement
 
 enum CaptureCommand: UInt8 {
     case startAudio = 65, startScopedAudio = 68, retryAudio = 82, stopAudio = 83
@@ -49,6 +50,9 @@ enum CaptureCommand: UInt8 {
 enum CaptureFailure {
     static func message(_ code: Int32) -> String {
         switch code {
+        case -1006: "上一接管会话尚未退出，请稍后重试"
+        case -1007: "按需服务响应超时，请检查系统批准状态"
+        case -1005: "按需服务连接失败。请在通用设置中关闭后重新注册，或使用临时认证。"
         case -1001: "未找到 PacketLogger；语音需安装 /Applications/PacketLogger.app，按键接管可独立使用"
         case -1003: "PacketLogger 未通过 Apple 签名校验；请使用 Apple 官方工具，按键接管可独立使用"
         case -1004: "PacketLogger 命令行工具不可执行；请重新安装 Apple 官方工具"
@@ -62,7 +66,7 @@ enum CaptureFailure {
 
 /// Wire messages contain only target reports; raw HCI lines never leave the helper.
 enum CaptureMessage {
-    case sniff(Bool), ready, audioReset, audioMode(Bool), isolation(Bool), keyboard([UInt8]), voice([UInt8], UInt16), status(String), failure(String)
+    case stopped, sniff(Bool), ready, audioReset, audioMode(Bool), isolation(Bool), keyboard([UInt8]), voice([UInt8], UInt16), status(String), failure(String)
     static func parse(_ line: String) -> CaptureMessage? {
         if line.hasPrefix("ERROR "), line.count < 1024 { return .failure(String(line.dropFirst(6))) }
         if line == "L 1" { return .sniff(true) }
@@ -70,6 +74,7 @@ enum CaptureMessage {
         if line == "A 0" { return .audioReset }
         if line == "M 1" { return .audioMode(true) }
         if line == "M 0" { return .audioMode(false) }
+        if line == "STOPPED" { return .stopped }
         if line == "READY" { return .ready }
         if line == "I 1" { return .isolation(true) }
         if line == "I 0" { return .isolation(false) }
@@ -105,6 +110,10 @@ final class HCIVoiceInput {
     var onAudioMode: (Bool) -> Void = { _ in }
     private(set) var audioEnabled = false
     private var wantsAudio = false
+    private var stopDeadline: TimeInterval?
+    private var readyDeadline: TimeInterval?
+    private var restartAfterStop = false
+    var onStopping: (Bool) -> Void = { _ in }
     private var wantsScopedAudio = false
     private(set) var isRunning = false
     private var generation = 0
@@ -117,6 +126,7 @@ final class HCIVoiceInput {
     private var keyboardReports = 0
     private let linkActivity = VoiceLinkActivity()
     private var target: IOBluetoothDevice?
+    private let wakeKeyGuard = RemoteWakeKeyGuard()
 
     func start(audio: Bool = true) {
         guard !isRunning else {
@@ -131,14 +141,24 @@ final class HCIVoiceInput {
         }
         target = targets.first
         let targetAddress = TargetRemote.normalizedAddress(address)
+        guard wakeKeyGuard.start(address: targetAddress) else {
+            onStatus("唤醒按键保护未启动，请检查适配器的辅助功能权限后重试", false)
+            return
+        }
         generation += 1
         let session = generation
         isRunning = true
         wantsAudio = audio
-        onStatus("等待管理员认证：仅接管目标遥控器按键，不依赖 PacketLogger", false)
+        let useService = CaptureRegistration.service.status == .enabled
+        if useService { onStatus("正在连接已批准的按需服务", false) }
+        else { onStatus(audio ? "等待管理员认证，接管遥控器并启动蓝牙语音" : "等待管理员认证，仅接管遥控器按键", false) }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var fd: Int32 = -1
-            let result = iprc_hci_open(executable, targetAddress, &fd)
+            var result = useService ? iprc_service_open(targetAddress, &fd) : iprc_hci_open(executable, targetAddress, &fd)
+            for delay in [0.25, 0.75] where useService && result == -1006 {
+                Thread.sleep(forTimeInterval: delay)
+                result = iprc_service_open(targetAddress, &fd)
+            }
             let opened = fd
             DispatchQueue.main.async {
                 guard let self, self.generation == session else {
@@ -148,23 +168,36 @@ final class HCIVoiceInput {
                     self.stop()
                     self.onStatus(CaptureFailure.message(result), false); return
                 }
-                self.descriptor = opened
-                _ = fcntl(opened, F_SETFL, fcntl(opened, F_GETFL) | O_NONBLOCK)
-                _ = fcntl(opened, F_SETNOSIGPIPE, 1)
-                self.timer = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.readAvailable() }
-                }
+                self.attach(opened)
             }
         }
     }
 
+    func attach(_ opened: Int32) {
+        descriptor = opened
+        guard fcntl(opened, F_SETFL, fcntl(opened, F_GETFL) | O_NONBLOCK) == 0,
+              fcntl(opened, F_SETNOSIGPIPE, 1) == 0 else {
+            failSession("接管通信初始化失败")
+            return
+        }
+        readyDeadline = ProcessInfo.processInfo.systemUptime + 10
+        timer = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.readAvailable() }
+        }
+    }
+
     func stop() {
+        stopDeadline = nil
+        readyDeadline = nil
+        restartAfterStop = false
+        onStopping(false)
         linkActivity.stop()
         target = nil
         if descriptor >= 0 { Self.logger.notice("foreground closing temporary capture connection") }
         generation += 1
         timer?.invalidate(); timer = nil
         if descriptor >= 0 { close(descriptor); descriptor = -1 }
+        wakeKeyGuard.stop()
         pending.removeAll()
         wantsAudio = false
         wantsScopedAudio = false
@@ -186,10 +219,11 @@ final class HCIVoiceInput {
     }
 
     func startAudio() {
+        if stopDeadline != nil { restartAfterStop = true; return }
         wantsAudio = true
         wantsScopedAudio = false
         guard descriptor >= 0 else { return }
-        if !send(.startAudio) { onStatus("音频启动请求未发送，请检查按键接管连接", true) }
+        if !send(.startAudio) { failSession("启动语音命令未送达") }
     }
 
     func startScopedAudio() {
@@ -204,10 +238,17 @@ final class HCIVoiceInput {
         linkActivity.stop()
         wantsAudio = false
         wantsScopedAudio = false
-        if descriptor >= 0 { _ = send(.stopAudio) }
-        audioEnabled = false
-        onAudioMode(false)
-        onAudioAvailable(false)
+        restartAfterStop = false
+        guard stopDeadline == nil, descriptor >= 0 else { return }
+        guard send(.stopAudio) else { failSession("停止语音命令未送达"); return }
+        stopDeadline = ProcessInfo.processInfo.systemUptime + 6
+        onStopping(true)
+        onStatus("正在停止语音，等待后台清理确认", true)
+    }
+
+    private func failSession(_ reason: String) {
+        stop()
+        onStatus(reason + "，已断开接管。后台清理未确认，请检查后重试。", false)
     }
 
     private func send(_ command: CaptureCommand) -> Bool {
@@ -216,26 +257,45 @@ final class HCIVoiceInput {
         return Darwin.write(descriptor, &byte, 1) == 1
     }
 
-    private func readAvailable() {
+    func readAvailable() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let stopDeadline, now >= stopDeadline { failSession("停止语音超时"); return }
+        if let readyDeadline, now >= readyDeadline { failSession("接管服务启动超时"); return }
         var bytes = [UInt8](repeating: 0, count: 65536)
         let count = read(descriptor, &bytes, bytes.count)
         if count < 0 {
             if errno != EAGAIN && errno != EINTR {
                 Self.logger.error("capture read failed errno=\(errno)")
-                stop()
+                failSession("读取接管通道失败")
             }
             return
         }
         guard count > 0 else {
             Self.logger.notice("capture helper reached EOF")
-            stop(); return
+            failSession("后台服务意外退出"); return
         }
         pending.append(contentsOf: bytes.prefix(count))
         while let end = pending.firstIndex(of: 10) {
             let line = String(decoding: pending[..<end], as: UTF8.self)
             pending.removeSubrange(...end)
             guard let message = CaptureMessage.parse(line) else { continue }
+            if stopDeadline != nil {
+                switch message {
+                case .stopped:
+                    stopDeadline = nil
+                    audioEnabled = false
+                    handle = nil
+                    onStopping(false)
+                    onAudioMode(false)
+                    onAudioAvailable(false)
+                    if restartAfterStop { restartAfterStop = false; startAudio() }
+                    continue
+                case .audioMode, .voice, .status, .audioReset, .sniff: continue
+                default: break
+                }
+            }
             switch message {
+            case .stopped: break
             case .sniff(let active):
                 if isolated && audioEnabled { linkActivity.sniff = active }
             case .audioMode(let enabled):
@@ -249,6 +309,7 @@ final class HCIVoiceInput {
                 onAudioAvailable(false)
                 if isolated { onIsolation(false); onIsolation(true) }
             case .ready:
+                readyDeadline = nil
                 onStatus("目标按键接管进程已启动；音频可单独开启", true)
                 if wantsScopedAudio { _ = send(.startScopedAudio); wantsScopedAudio = false }
                 else if wantsAudio { startAudio() }

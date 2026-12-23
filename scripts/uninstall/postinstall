@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+[ "$3" = / ] || exit 1
+remove_bundle() {
+    [ -d "$1" ] || return 0
+    [ ! -L "$1" ] && [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist")" = "$2" ] || exit 1
+    /bin/rm -rf "$1"
+}
+# Never tear down an active recording or privileged session mid-cleanup.
+if /usr/bin/pgrep -x IPRC1000Adapter >/dev/null; then
+    echo "请先停止接管并退出 IPRC1000 Adapter，再重新卸载。" >&2
+    exit 1
+fi
+if /bin/launchctl print system/local.iprc1000.capture >/dev/null 2>&1; then
+    /bin/launchctl bootout system/local.iprc1000.capture
+fi
+remove_bundle "/Applications/IPRC1000 Adapter.app" local.iprc1000.adapter
+driver=/Library/Audio/Plug-Ins/HAL/IPRC1000Mic.driver
+if [ -d "$driver" ]; then
+    remove_bundle "$driver" local.iprc1000.mic
+    /usr/bin/killall coreaudiod || true
+fi
+/usr/sbin/pkgutil --forget local.iprc1000.app.pkg || true
+/usr/sbin/pkgutil --forget local.iprc1000.mic.pkg || true

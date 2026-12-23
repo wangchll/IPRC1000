@@ -20,6 +20,15 @@ final class FloatRingBuffer: @unchecked Sendable {
     private var readIndex = 0
     private var writeIndex = 0
     private var available = 0
+    private var renderedAt = mach_absolute_time()
+    var renderAge: TimeInterval {
+        lock.lock()
+        let last = renderedAt
+        lock.unlock()
+        var scale = mach_timebase_info_data_t()
+        mach_timebase_info(&scale)
+        return Double(mach_absolute_time() - last) * Double(scale.numer) / Double(scale.denom) / 1e9
+    }
     private let lock = NSLock()
 
     init(capacity: Int) { storage = [Float](repeating: 0, count: capacity) }
@@ -60,6 +69,7 @@ final class FloatRingBuffer: @unchecked Sendable {
         }
         guard lock.try() else { return }
         defer { lock.unlock() }
+        renderedAt = mach_absolute_time()
         let frames = buffers.reduce(Int.max) { min($0, Int($1.mDataByteSize) / (4 * max(1, Int($1.mNumberChannels)))) }
         guard !buffers.isEmpty else { return }
         for frame in 0..<frames {
@@ -117,13 +127,13 @@ final class BlackHoleOutput: @unchecked Sendable {
     deinit { stop() }
 
     func start() -> (ok: Bool, message: String) {
-        guard let found = Self.findDevice(named: "BlackHole 2ch") else {
-            return (false, "未找到 BlackHole 2ch")
+        guard let found = Self.preferredDevice()?.id else {
+            return (false, "未检测到 IPRC1000 Mic 或 BlackHole 2ch")
         }
         device = found
         guard let rate = Self.nominalSampleRate(of: found), rate.isFinite,
               rate >= 16000, rate <= 192000, Self.hasFloatOutput(found) else {
-            return (false, "BlackHole 输出需为 16–192 kHz、32-bit Float PCM")
+            return (false, "虚拟麦克风输出需为 16–192 kHz、32-bit Float PCM")
         }
         sampleRate = rate
         ring = FloatRingBuffer(capacity: Int(rate * 0.7))
@@ -133,16 +143,16 @@ final class BlackHoleOutput: @unchecked Sendable {
             found, blackHoleIOProc, Unmanaged.passUnretained(self).toOpaque(), &proc
         )
         guard created == noErr, let proc else {
-            return (false, "无法打开 BlackHole 2ch 输出（\(created)）")
+            return (false, "无法打开虚拟麦克风输出（\(created)）")
         }
         ioProcID = proc
         let started = AudioDeviceStart(found, proc)
         guard started == noErr else {
             AudioDeviceDestroyIOProcID(found, proc)
             ioProcID = nil
-            return (false, "无法启动 BlackHole 2ch（\(started)）")
+            return (false, "无法启动虚拟麦克风（\(started)）")
         }
-        return (true, "BlackHole 2ch 已就绪")
+        return (true, "\(Self.property(found, kAudioObjectPropertyName) ?? "虚拟麦克风") 已就绪")
     }
 
     func stop() {
@@ -159,6 +169,11 @@ final class BlackHoleOutput: @unchecked Sendable {
 
     func enqueue16kMono(_ samples: [Int16]) {
         ring.write(resampler.process(samples, sampleRate: sampleRate))
+    }
+
+    var healthy: Bool {
+        ioProcID != nil && ring.renderAge < 3 &&
+            Self.nominalSampleRate(of: device) == sampleRate && Self.hasFloatOutput(device)
     }
 
     var queuedDuration: TimeInterval { Double(ring.pendingCount) / sampleRate }
@@ -185,7 +200,7 @@ final class BlackHoleOutput: @unchecked Sendable {
             && format.mBytesPerFrame == 4 * channels
     }
 
-    static func findDevice(named name: String) -> AudioDeviceID? {
+    static func preferredDevice() -> (id: AudioDeviceID, uid: String)? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -197,12 +212,18 @@ final class BlackHoleOutput: @unchecked Sendable {
         var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
                                          &size, &devices) == noErr else { return nil }
-        return devices.first { deviceName(of: $0) == name }
+        let candidates = devices.compactMap { id in
+            property(id, kAudioDevicePropertyDeviceUID).map { (id, $0) }
+        }
+        for uid in ["IPRC1000Mic2ch_UID", "BlackHole2ch_UID"] {
+            if let match = candidates.first(where: { $0.1 == uid }) { return match }
+        }
+        return nil
     }
 
-    private static func deviceName(of device: AudioDeviceID) -> String? {
+    private static func property(_ device: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )

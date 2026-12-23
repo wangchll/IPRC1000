@@ -102,9 +102,9 @@ func propertyDataSize(
     return size
 }
 
-func deviceName(_ deviceID: AudioDeviceID) -> String? {
+func deviceName(_ deviceID: AudioDeviceID, selector: AudioObjectPropertySelector = kAudioObjectPropertyName) -> String? {
     var address = AudioObjectPropertyAddress(
-        mSelector: kAudioObjectPropertyName,
+        mSelector: selector,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
@@ -145,6 +145,12 @@ func outputDevice(named wantedName: String) throws -> AudioDeviceID {
     )
     guard status == noErr else {
         throw HelperError.message("Could not enumerate CoreAudio devices (\(status))")
+    }
+    if let uid = ProcessInfo.processInfo.environment["IPRC1000_OUTPUT_UID"] {
+        guard let device = devices.first(where: {
+            hasOutputStreams($0) && deviceName($0, selector: kAudioDevicePropertyDeviceUID) == uid
+        }) else { throw HelperError.message("Virtual microphone unavailable: \(uid)") }
+        return device
     }
     if let exact = devices.first(where: { hasOutputStreams($0) && deviceName($0) == wantedName }) {
         return exact

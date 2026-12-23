@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+driver="$3/Library/Audio/Plug-Ins/HAL/IPRC1000Mic.driver"
+/usr/bin/codesign --verify --strict "$driver"
+snapshot="$(dirname "$0")/before"
+if [ -f "$snapshot" ] && /usr/bin/shasum -a 256 -c "$snapshot"; then exit 0; fi
+if [ "$3" = / ]; then /usr/bin/killall coreaudiod || echo '请重启 Mac 以加载虚拟麦克风'; fi

@@ -1,4 +1,8 @@
 import AppKit
+import CoreBluetooth
+import CoreAudio
+import IOBluetooth
+import Speech
 import ApplicationServices
 import Foundation
 import IOKit.hid
@@ -6,6 +10,39 @@ import IOKit.hid
 @MainActor
 final class AppModel: ObservableObject {
     let mappings = MappingStore()
+    let update = SoftwareUpdate()
+
+    @Published var showSetup = !UserDefaults.standard.bool(forKey: "setupCompleted")
+    @Published var listeningAllowed = false
+    @Published var accessibilityAllowed = false
+    @Published var bluetoothAccess = CBManager.authorization
+    @Published var speechAccess = SFSpeechRecognizer.authorizationStatus()
+    @Published var micStatus = "尚未检测"
+    @Published var weTypeEnabled = false
+    @Published var keyCount = 0
+    @Published var testingKeys = false {
+        didSet {
+            guard oldValue != testingKeys else { return }
+            if testingKeys {
+                cancelGestures()
+                stopVoiceInput(preservingRequest: true)
+            } else if deviceAudioEnabled && inputRequested { enableTranscription() }
+        }
+    }
+    @Published var deviceSummary = "尚未检查配对"
+    @Published var micReady = false
+    @Published var driverVersion: String?
+    @Published var authorizing = false
+    @Published var audioCount = 0
+    @Published var signalCount = 0
+    @Published var stoppingAudio = false
+    @Published var gain = UserDefaults.standard.object(forKey: "micGain") as? Double ?? 1 {
+        didSet {
+            voice.gain = gain
+            UserDefaults.standard.set(gain, forKey: "micGain")
+        }
+    }
+    var permissionsReady: Bool { listeningAllowed && accessibilityAllowed }
 
     @Published var hidStatus = "正在启动按键适配…"
     @Published var hidReady = false
@@ -24,7 +61,7 @@ final class AppModel: ObservableObject {
     @Published var inputRequested = false
     @Published var inputProvider = VoiceInputProvider(rawValue: UserDefaults.standard.string(forKey: "voiceInputProvider") ?? "") ?? .systemSpeech {
         didSet {
-            stopVoiceInput()
+            if inputProvider != oldValue { reconfigureInput() }
             UserDefaults.standard.set(inputProvider.rawValue, forKey: "voiceInputProvider")
         }
     }
@@ -36,7 +73,7 @@ final class AppModel: ObservableObject {
         return binding
     }() {
         didSet {
-            stopVoiceInput()
+            if inputProvider == .externalIME && oldValue != externalShortcut { reconfigureInput() }
             if let data = try? JSONEncoder().encode(externalShortcut) {
                 UserDefaults.standard.set(data, forKey: "externalVoiceShortcut")
             }
@@ -44,7 +81,7 @@ final class AppModel: ObservableObject {
     }
     @Published var externalShortcutToggles = UserDefaults.standard.bool(forKey: "externalVoiceShortcutToggles") {
         didSet {
-            stopVoiceInput()
+            if inputProvider == .externalIME && oldValue != externalShortcutToggles { reconfigureInput() }
             UserDefaults.standard.set(externalShortcutToggles, forKey: "externalVoiceShortcutToggles")
         }
     }
@@ -60,7 +97,75 @@ final class AppModel: ObservableObject {
     private var voiceFilterTimer: Timer?
     private var started = false
     private var hidStarted = false
-    private var heldBindings: [RemoteKey: KeyBinding] = [:]
+    private struct Press {
+        let pid: pid_t?
+        let profile: UUID
+        let single: KeyBinding
+        var timer: Task<Void, Never>?
+        var waitingForSecond = false
+        var fired = false
+    }
+    private var presses: [RemoteKey: Press] = [:]
+
+    private func fire(_ key: RemoteKey, _ action: KeyBinding) {
+        guard let press = presses[key] else { return }
+        presses[key]?.fired = true
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == press.pid else { return }
+        KeyEmitter.emit(action)
+        KeyEmitter.release(action)
+    }
+
+    private func press(_ key: RemoteKey) {
+        let app = NSWorkspace.shared.frontmostApplication
+        guard let profile = mappings.profile(for: app?.bundleIdentifier) else { return }
+        let single = profile.values[key] ?? .none
+        let old = presses.removeValue(forKey: key)
+        old?.timer?.cancel()
+        if key == .microphone || (profile.doubleTap[key] == nil && profile.longPress[key] == nil) {
+            heldBindings[key] = (single, app?.processIdentifier)
+            KeyEmitter.emit(single)
+            return
+        }
+        presses[key] = Press(pid: app?.processIdentifier, profile: profile.id, single: single)
+        if let old, old.waitingForSecond, old.profile == profile.id,
+           old.pid == app?.processIdentifier, let double = profile.doubleTap[key] {
+            fire(key, double)
+        } else if let long = profile.longPress[key] {
+            presses[key]?.timer = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(550))
+                if !Task.isCancelled { self?.fire(key, long) }
+            }
+        }
+    }
+
+    private func releaseGesture(_ key: RemoteKey) -> Bool {
+        guard let press = presses[key] else { return false }
+        press.timer?.cancel()
+        if press.fired {
+            presses[key] = nil
+        } else if mappings.profiles.first(where: { $0.id == press.profile })?.doubleTap[key] != nil {
+            presses[key]?.waitingForSecond = true
+            presses[key]?.timer = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                self?.fire(key, press.single)
+                self?.presses[key] = nil
+            }
+        } else {
+            fire(key, press.single)
+            presses[key] = nil
+        }
+        return true
+    }
+
+    func cancelGestures() {
+        for press in presses.values { press.timer?.cancel() }
+        presses.removeAll()
+        for binding in heldBindings.values { KeyEmitter.release(binding.action) }
+        heldBindings.removeAll()
+    }
+
+    private var heldBindings: [RemoteKey: (action: KeyBinding, pid: pid_t?)] = [:]
 
     func start() {
         guard !started else { return }
@@ -78,11 +183,14 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+        hid.onReset = { [weak self] in MainActor.assumeIsolated { self?.cancelGestures() } }
         hid.onKey = { [weak self] key in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.keyCount += 1
                 self.lastKey = key.title
                 self.lastRemoteKey = key
+                if self.testingKeys || (self.stoppingAudio && key == .microphone) { return }
                 if key == .microphone, self.inputEnabled {
                     if self.inputProvider == .externalIME {
                         let wasActive = self.externalVoice.active
@@ -100,9 +208,7 @@ final class AppModel: ObservableObject {
                     }
                     return
                 }
-                let binding = self.mappings.values[key] ?? .none
-                if binding.requiresReleaseEvent { self.heldBindings[key] = binding }
-                KeyEmitter.emit(binding)
+                self.press(key)
             }
         }
         hid.onKeyRepeat = { [weak self] key in
@@ -110,7 +216,13 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 guard key != .unknown16 else { return }
                 if key == .microphone, self.inputEnabled { return }
-                KeyEmitter.emitRepeat(self.mappings.values[key] ?? .none)
+                if self.testingKeys { return }
+                guard let held = self.heldBindings[key] else { return }
+                guard let pid = held.pid, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                    self.cancelGestures()
+                    return
+                }
+                KeyEmitter.emitRepeat(held.action)
             }
         }
         hid.onKeyUp = { [weak self] key in
@@ -118,7 +230,7 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 guard key != .unknown16 else { return }
                 if let held = self.heldBindings.removeValue(forKey: key) {
-                    KeyEmitter.release(held)
+                    KeyEmitter.release(held.action)
                     return
                 }
                 if key == .microphone, self.inputEnabled {
@@ -126,8 +238,7 @@ final class AppModel: ObservableObject {
                     if self.inputProvider == .externalIME { self.externalVoice.remoteReleased() }
                     return
                 }
-                let binding = self.mappings.values[key] ?? .none
-                KeyEmitter.release(binding)
+                _ = self.releaseGesture(key)
             }
         }
         voice.onStatus = { [weak self] message, ready in
@@ -175,8 +286,12 @@ final class AppModel: ObservableObject {
             let wasActive = self?.deviceVoiceActive == true
             self?.deviceVoiceStatus = message
             self?.deviceVoiceActive = active
+            self?.authorizing = !active && self?.deviceVoice.isRunning == true
             if !active { self?.voice.connectionChanged(false) }
-            if wasActive && !active { self?.stopVoiceInput() }
+            if !active, let self, !self.deviceVoice.isRunning {
+                if wasActive || self.inputRequested { self.stopVoiceInput() }
+                if !self.hidStarted && self.permissionsReady && !self.shuttingDown { self.hidStarted = true; self.hid.start() }
+            }
         }
         deviceVoice.onAudioAvailable = { [weak self] available in
             guard let self else { return }
@@ -185,6 +300,7 @@ final class AppModel: ObservableObject {
                 self.voice.connectionChanged(false)
             }
         }
+        deviceVoice.onStopping = { [weak self] value in self?.stoppingAudio = value }
         deviceVoice.onAudioMode = { [weak self] enabled in
             guard let self else { return }
             self.deviceAudioEnabled = enabled
@@ -195,13 +311,17 @@ final class AppModel: ObservableObject {
         }
         deviceVoice.onReport = { [weak self] report, changed in
             guard let self else { return }
+            guard !self.testingKeys else { return }
             if changed { self.voice.connectionChanged(true) }
             self.voice.receive(report, reportID: 0xF7)
         }
         externalVoice.onBeforeFn = { [weak self] in self?.hid.prepareDeviceFilter() == true }
         externalVoice.onStatus = { [weak self] message in self?.cursorInputStatus = message }
         transcription.onText = { [weak self] text in self?.transcript = text }
-        transcription.onStatus = { [weak self] text in self?.transcriptionStatus = text }
+        transcription.onStatus = { [weak self] text in
+            self?.transcriptionStatus = text
+            self?.speechAccess = SFSpeechRecognizer.authorizationStatus()
+        }
         transcription.onEnabled = { [weak self] enabled in self?.inputEnabled = enabled }
         transcription.onBegin = { [weak self] in
             let target = CursorTextInput()
@@ -214,9 +334,12 @@ final class AppModel: ObservableObject {
         cursorInput.onStatus = { [weak self] message in self?.cursorInputStatus = message }
         voice.onSamples = { [weak self] samples in
             MainActor.assumeIsolated {
-                guard let self, self.inputEnabled else { return }
+                guard let self else { return }
+                self.audioCount += 1
+                guard self.inputEnabled else { return }
                 if self.inputProvider == .systemSpeech { self.transcription.append(samples) }
-                else if self.externalVoice.usingHelper { self.externalVoice.append(samples) }
+                else if self.inputProvider == .externalIME && self.externalVoice.active { self.externalVoice.append(samples) }
+                if samples.contains(where: { abs(Int($0)) >= 128 }) { self.signalCount += 1 }
             }
         }
         voice.onUtteranceEnd = { [weak self] in
@@ -226,30 +349,113 @@ final class AppModel: ObservableObject {
                 else { self.externalVoice.finish() }
             }
         }
+        gain = gain.isFinite ? min(3, max(0.5, gain)) : 1
+        voice.gain = gain
         voice.start()
-        preparePermissions()
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.deviceAudioEnabled, !self.stoppingAudio,
+                      self.inputProvider != .systemSpeech, !self.voice.outputHealthy else { return }
+                self.audioDevicesChanged()
+            }
+        }
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in self?.audioDevicesChanged() }
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                               &devicesProperty, .main, listener) == noErr {
+            devicesListener = listener
+        }
+        refreshPermissions()
+        refreshMic()
     }
 
+    private var resumeAudio = false
+    private var resumeInput = false
+    private var devicesProperty = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    private var healthTimer: Timer?
+    private var devicesListener: AudioObjectPropertyListenerBlock?
+    private var outputDevice: AudioDeviceID?
+
+    func prepareForSleep() {
+        cancelGestures()
+        resumeAudio = deviceAudioEnabled
+        resumeInput = inputRequested
+        if resumeAudio { stopDeviceAudio() }
+    }
+
+    func resumeAfterSleep() {
+        refreshPermissions()
+        refreshMic()
+        defer { resumeAudio = false; resumeInput = false }
+        guard resumeAudio && deviceVoiceActive && permissionsReady,
+              inputProvider == .systemSpeech || micReady else { return }
+        inputRequested = resumeInput
+        deviceVoice.startAudio()
+    }
+
+    private func audioDevicesChanged() {
+        let next = BlackHoleOutput.preferredDevice()?.id
+        guard !shuttingDown, !stoppingAudio, next != outputDevice || (next != nil && !voice.outputHealthy) else { return }
+        if deviceAudioEnabled && inputProvider != .systemSpeech {
+            let resume = inputRequested
+            stopVoiceInput()
+            refreshOutput()
+            if micReady && resume { enableTranscription() }
+            else if !micReady {
+                stopDeviceAudio()
+                deviceVoiceStatus = "虚拟麦克风断开，已停止语音。连接后请重新开启。"
+            }
+        } else { refreshOutput() }
+    }
+
+    private var shuttingDown = false
+
     func shutdown() {
+        shuttingDown = true
+        update.discard()
+        healthTimer?.invalidate()
+        if let devicesListener {
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                                   &devicesProperty, .main, devicesListener)
+            self.devicesListener = nil
+        }
+        cancelGestures()
         deviceVoice.stop()
         stopVoiceInput()
         hid.stop()
-        for binding in heldBindings.values { KeyEmitter.release(binding) }
-        heldBindings.removeAll()
+    }
+
+    private func prepareCapture() {
+        guard !deviceVoice.isRunning else { return }
+        hid.stop()
+        hidStarted = false
+        hidReady = false
     }
 
     func startDeviceVoice() {
+        guard !authorizing, !stoppingAudio, !testingKeys else { return }
+        guard permissionsReady else { showSetup = true; return }
+        if !deviceAudioEnabled { refreshMic() }
+        if inputProvider != .systemSpeech && !voice.outputReady {
+            cursorInputStatus = micStatus
+            deviceVoiceStatus = "请先安装或修复虚拟麦克风"
+            return
+        }
         inputRequested = true
         cursorInputStatus = "正在启用蓝牙语音输入，等待目标遥控器接管"
-        if !deviceVoice.isRunning { hid.stop() }
+        prepareCapture()
         deviceVoice.start(audio: true)
     }
     func startScopedDeviceVoice() {
-        if !deviceVoice.isRunning { hid.stop() }
+        prepareCapture()
         deviceVoice.startScopedAudio()
     }
     func startKeyboardAdaptation() {
-        if !deviceVoice.isRunning { hid.stop() }
+        guard !authorizing, !stoppingAudio else { return }
+        guard permissionsReady else { showSetup = true; return }
+        prepareCapture()
         deviceVoice.start(audio: false)
     }
     func stopDeviceAudio() {
@@ -258,11 +464,20 @@ final class AppModel: ObservableObject {
     }
     func retryDeviceAudio() { deviceVoice.retryAudio() }
     func stopDeviceVoice() {
+        resumeAudio = false
         deviceVoice.stop()
         stopVoiceInput()
-        if hidStarted { hid.start() }
     }
+    private func reconfigureInput() {
+        let resume = inputRequested
+        stopVoiceInput(preservingRequest: resume)
+        guard resume, deviceAudioEnabled, !stoppingAudio else { return }
+        if inputProvider != .systemSpeech { refreshOutput() }
+        enableTranscription()
+    }
+
     func enableTranscription() {
+        guard !testingKeys && !stoppingAudio else { return }
         guard deviceVoiceActive, deviceAudioEnabled else {
             cursorInputStatus = "请先启用蓝牙语音输入"
             return
@@ -273,8 +488,17 @@ final class AppModel: ObservableObject {
             return
         }
         guard !inputEnabled else { return }
-        if inputProvider == .systemSpeech { transcription.enable() }
-        else {
+        if inputProvider == .systemSpeech {
+            voice.directBlackHoleOutput = false
+            transcription.enable()
+        } else if !voice.outputReady {
+            inputRequested = false
+            cursorInputStatus = micStatus
+        } else if inputProvider == .microphoneOnly {
+            voice.directBlackHoleOutput = true
+            inputEnabled = true
+            cursorInputStatus = "请在录音或通话软件中选择虚拟麦克风。系统默认麦克风保持不变。"
+        } else {
             guard externalShortcut.kind == .keyboard else {
                 cursorInputStatus = "请配置外部输入法的语音快捷键"
                 return
@@ -296,7 +520,7 @@ final class AppModel: ObservableObject {
                 }
             }
             transcriptionStatus = "由外部输入法完成识别与光标输入"
-            cursorInputStatus = "已启用；按住遥控器说话时临时使用 BlackHole，结束后恢复系统麦克风"
+            cursorInputStatus = "已启用；按住遥控器说话时临时使用虚拟麦克风，结束后恢复系统麦克风"
         }
     }
 
@@ -308,7 +532,7 @@ final class AppModel: ObservableObject {
         transcription.disable()
         externalVoice.stop()
         voice.cancelExternalAudio()
-        voice.directBlackHoleOutput = true
+        voice.directBlackHoleOutput = false
         cursorInputStatus = "语音输入已停用"
     }
 
@@ -317,7 +541,10 @@ final class AppModel: ObservableObject {
             cursorInputStatus = "缺少输入测试页"
             return
         }
-        let browser = URL(fileURLWithPath: "/Applications/Microsoft Edge.app")
+        guard let browser = NSWorkspace.shared.urlForApplication(toOpen: page) else {
+            cursorInputStatus = "未找到可打开测试页的浏览器"
+            return
+        }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         configuration.addsToRecentItems = false
@@ -340,54 +567,75 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Automatic startup never re-prompts a permission that was already answered.
-    private func preparePermissions() {
-        let access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
-        switch access {
-        case kIOHIDAccessTypeGranted:
-            startHID()
-        case kIOHIDAccessTypeUnknown:
-            let key = "inputMonitoringPromptRequested"
-            guard !UserDefaults.standard.bool(forKey: key) else {
-                hidStatus = "等待输入监控授权；不会重复弹窗"
-                return
-            }
-            UserDefaults.standard.set(true, forKey: key)
-            if IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) {
-                startHID()
-            } else {
-                hidStatus = "输入监控未授权；请从状态栏打开隐私设置"
-            }
-        default:
-            hidStatus = "输入监控未授权；请从状态栏打开隐私设置"
+    func inspectRemote() {
+        bluetoothAccess = CBManager.authorization
+        guard bluetoothAccess != .denied && bluetoothAccess != .restricted else {
+            deviceSummary = "系统未允许蓝牙访问"
+            return
+        }
+        let matches = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [])
+            .filter { $0.name == TargetRemote.productName }
+        switch matches.count {
+        case 0: deviceSummary = "尚未配对 IPRC1000"
+        case 1: deviceSummary = matches[0].isConnected() ? "蓝牙已连接" : "已配对，请按任意键唤醒"
+        default: deviceSummary = "检测到多只 IPRC1000，请仅保留一只配对"
         }
     }
 
-    private func startHID() {
-        guard !hidStarted else { return }
-        hidStarted = true
-        hid.start()
+    func refreshMic() {
+        guard !deviceAudioEnabled else { return }
+        refreshOutput()
     }
 
-    /// User-initiated permission action. This is the only path allowed to show a prompt again.
-    func requestPermissions() {
-        if !AXIsProcessTrusted() {
-            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
+    private func refreshOutput() {
+        outputDevice = BlackHoleOutput.preferredDevice()?.id
+        let plist = URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL/IPRC1000Mic.driver/Contents/Info.plist")
+        driverVersion = (try? Data(contentsOf: plist)).flatMap {
+            try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
+        }?["CFBundleShortVersionString"] as? String
+        micStatus = voice.refreshOutput()
+        micReady = voice.outputReady
+        if driverVersion != nil && !micReady { micStatus = "驱动已安装但无法使用。\(micStatus)" }
+    }
+
+    func refreshPermissions() {
+        listeningAllowed = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+        accessibilityAllowed = AXIsProcessTrusted()
+        bluetoothAccess = CBManager.authorization
+        speechAccess = SFSpeechRecognizer.authorizationStatus()
+        weTypeEnabled = ExternalVoiceInput.weTypeEnabled
+        if !permissionsReady {
+            if deviceVoice.isRunning { stopDeviceVoice() }
+            if hidStarted { hid.stop() }
+            hidStarted = false
+            hidReady = false
+            hidStatus = listeningAllowed ? "需要辅助功能权限" : "需要输入监控权限"
+        } else if !hidStarted && !deviceVoice.isRunning {
+            hidStarted = true
+            hid.start()
         }
-        switch IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) {
-        case kIOHIDAccessTypeGranted:
-            startHID()
-        case kIOHIDAccessTypeUnknown:
+    }
+
+    func requestMonitoring() {
+        if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeUnknown &&
+           !UserDefaults.standard.bool(forKey: "inputMonitoringPromptRequested") {
             UserDefaults.standard.set(true, forKey: "inputMonitoringPromptRequested")
-            if IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) { startHID() }
-        default:
-            openPrivacySettings()
-        }
+            _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        } else { openPrivacy("ListenEvent") }
+        refreshPermissions()
     }
 
-    private func openPrivacySettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") else { return }
-        NSWorkspace.shared.open(url)
+    func requestAccessibility() {
+        if !UserDefaults.standard.bool(forKey: "accessibilityPromptRequested") {
+            UserDefaults.standard.set(true, forKey: "accessibilityPromptRequested")
+            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        } else { openPrivacy("Accessibility") }
+        refreshPermissions()
+    }
+
+    func openPrivacy(_ pane: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }

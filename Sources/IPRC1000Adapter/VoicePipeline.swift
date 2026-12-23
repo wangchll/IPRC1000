@@ -168,8 +168,8 @@ final class VoiceController: @unchecked Sendable {
     var directBlackHoleOutput = true
     private let output = BlackHoleOutput()
     private var stream = ClassicVoiceStream()
-    private var outputReady = false
-    private var outputMessage = ""
+    private(set) var outputReady = false
+    var outputHealthy: Bool { outputReady && output.healthy }
     private var lastArrival: TimeInterval?
     private var timer: Timer?
     private var packets = 0
@@ -196,19 +196,33 @@ final class VoiceController: @unchecked Sendable {
         startupTimer = nil
         startupSamples.removeAll(keepingCapacity: true)
         externalAudio = false
+        output.resetAudio()
     }
 
     deinit { timer?.invalidate() }
 
-    func start() {
+    var gain: Double = 1
+    static func amplify(_ samples: [Int16], gain: Double) -> [Int16] {
+        guard gain != 1 else { return samples }
+        return samples.map { Int16(clamping: Int(Double($0) * gain)) }
+    }
+
+    @discardableResult
+    func refreshOutput() -> String {
+        output.stop()
         let status = output.start()
         outputReady = status.ok
-        outputMessage = status.message
-        onStatus(status.ok ? "等待 Classic HID F7 语音报告；按住麦克风键说话" : status.message, false)
+        return status.message
+    }
+
+    func start() {
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self, let last = self.lastArrival,
                   ProcessInfo.processInfo.systemUptime - last > 0.5 else { return }
-            if self.externalAudio && (self.startupTimer != nil || self.output.queuedDuration > 0) { return }
+            if self.externalAudio && (self.startupTimer != nil || self.output.queuedDuration > 0) {
+                if ProcessInfo.processInfo.systemUptime - last < 2 { return }
+                self.cancelExternalAudio()
+            }
             self.lastArrival = nil
             self.stream.reset()
             self.output.resetAudio()
@@ -235,20 +249,23 @@ final class VoiceController: @unchecked Sendable {
         guard let chunk = stream.append(frame, at: now) else { return }
         lastArrival = now
         packets += 1
-        onSamples(chunk.samples)
+        let samples = Self.amplify(chunk.samples, gain: gain)
+        onSamples(samples)
+        let peak = samples.reduce(0) { max($0, abs(Int($1))) }
+        onLevel(Float(peak) / 32768)
         guard outputReady else {
-            onStatus("已收到 Classic F7；\(outputMessage)", false)
+            if packets == 1 || chunk.restarted || packets % 50 == 0 {
+                onStatus("正在接收遥控器语音", true)
+            }
             return
         }
         if directBlackHoleOutput {
             if chunk.restarted { output.resetAudio() }
-            if startupTimer != nil { startupSamples.append(contentsOf: chunk.samples) }
-            else { output.enqueue16kMono(chunk.samples) }
+            if startupTimer != nil { startupSamples.append(contentsOf: samples) }
+            else { output.enqueue16kMono(samples) }
         }
-        let peak = frame.samples.reduce(0) { max($0, abs(Int($1))) }
-        onLevel(Float(peak) / 32768)
         if packets == 1 || chunk.restarted || packets % 50 == 0 {
-            onStatus("F7 → BlackHole 2ch · \(packets) 帧 · 缺序号 \(stream.missing) · 丢弃 \(stream.discarded) · 重同步 \(stream.resynchronized)", true)
+            onStatus("遥控器语音 · \(packets) 帧 · 缺序号 \(stream.missing) · 丢弃 \(stream.discarded) · 重同步 \(stream.resynchronized)", true)
         }
     }
 }

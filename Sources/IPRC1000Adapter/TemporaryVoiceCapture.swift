@@ -9,11 +9,15 @@ import os
 @MainActor
 enum TemporaryVoiceCapture {
     private static let logger = Logger(subsystem: "local.iprc1000.adapter", category: "CaptureLifecycle")
-    static func run(address: String) -> Int32 {
+    static func run(address: String, channel: Int32? = nil) -> Int32 {
+        let inputFD = channel ?? STDIN_FILENO
+        let outputFD = channel ?? STDOUT_FILENO
         guard geteuid() == 0, setuid(0) == 0,
               address.count == 12, address.allSatisfy({ $0.isHexDigit }) else { return 77 }
         guard IOHIDAccess.granted else {
-            print("ERROR 适配器缺少输入监控授权，请在系统设置中检查 IPRC1000 Adapter"); return 77
+            let message = "ERROR 适配器缺少输入监控授权，请在系统设置中检查 IPRC1000 Adapter\n"
+            _ = message.withCString { write(outputFD, $0, message.utf8.count) }
+            return 77
         }
         signal(SIGPIPE, SIG_IGN)
         var capture: IPRCNativeCaptureRef?
@@ -29,7 +33,7 @@ enum TemporaryVoiceCapture {
             if let capture { iprc_native_capture_destroy(capture) }
             capture = nil
         }
-        _ = fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(inputFD, F_SETFL, fcntl(inputFD, F_GETFL) | O_NONBLOCK)
         let keys = DeviceVoiceInput(expectedAddress: address)
         var alive = true
         var exitReason = "outbound control queue exceeded limit"
@@ -38,7 +42,7 @@ enum TemporaryVoiceCapture {
         var microphoneHeld = false
         var heldReport: [UInt8] = []
         var outbound = CaptureOutputBuffer()
-        _ = fcntl(STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(outputFD, F_SETFL, fcntl(outputFD, F_GETFL) | O_NONBLOCK)
         func send(_ line: String) {
             if !outbound.append(line, audio: line.hasPrefix("F ")) { alive = false }
         }
@@ -68,7 +72,7 @@ enum TemporaryVoiceCapture {
         send("READY")
         while alive {
             var byte: UInt8 = 0
-            let control = read(STDIN_FILENO, &byte, 1)
+            let control = read(inputFD, &byte, 1)
             if control == 0 { exitReason = "foreground pipe EOF"; break }
             if control > 0 {
                 guard let command = CaptureCommand(rawValue: byte) else { exitReason = "invalid control byte"; break }
@@ -106,6 +110,7 @@ enum TemporaryVoiceCapture {
                     let restored = traceLease?.stop() ?? true
                     traceLease = nil
                     send("M 0")
+                    send("STOPPED")
                     send(restored ? "S 蓝牙语音已停止；诊断配置已恢复，目标按键独占保持" : "S 蓝牙语音已停止；诊断配置恢复待检查，目标按键独占保持")
                 case .retryAudio:
                     if audioRequested {
@@ -185,7 +190,7 @@ enum TemporaryVoiceCapture {
                     }
                 }
             }
-            if !outbound.flush(to: STDOUT_FILENO) {
+            if !outbound.flush(to: outputFD) {
                 exitReason = "foreground pipe write failed errno=\(errno)"
                 break
             }

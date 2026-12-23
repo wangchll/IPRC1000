@@ -73,6 +73,7 @@ enum DiagnosticRunner {
             if level > 0.01 { write("VOICE LEVEL: \(level)") }
         }
         voice.start()
+        write(voice.refreshOutput())
         hid.start()
         withExtendedLifetime(hid) {
             RunLoop.main.run(until: Date().addingTimeInterval(6))

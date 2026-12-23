@@ -1,4 +1,7 @@
+import CryptoKit
 import CoreAudio
+import CoreGraphics
+import CRemoteSupport
 import Darwin
 import Foundation
 import IOKit.hid
@@ -7,6 +10,46 @@ import IOKit.hid
 enum SelfTest {
     static func run() -> Bool {
         var failures: [String] = []
+        var sockets: [Int32] = [-1, -1]
+        if socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 {
+            let capture = HCIVoiceInput()
+            var stopping = false
+            var status = ""
+            capture.onStopping = { stopping = $0 }
+            capture.onStatus = { message, _ in status = message }
+            capture.attach(sockets[0])
+            func receive(_ line: String) {
+                _ = line.withCString { write(sockets[1], $0, line.utf8.count) }
+                capture.readAvailable()
+            }
+            receive("READY\nM 1\n")
+            capture.stopAudio()
+            receive("M 0\n")
+            check(stopping && capture.audioEnabled, "wait for explicit stop acknowledgement", into: &failures)
+            receive("STOPPED\n")
+            check(!stopping && !capture.audioEnabled, "acknowledged stop preserves connection", into: &failures)
+            receive("M 1\n")
+            close(sockets[1])
+            capture.stopAudio()
+            check(!capture.audioEnabled && status.contains("后台清理未确认") && fcntl(sockets[0], F_GETFD) == -1,
+                  "failed stop closes capture channel and reports uncertainty", into: &failures)
+            capture.stop()
+        } else { failures.append("capture test socketpair") }
+        let updateKey = Curve25519.Signing.PrivateKey()
+        let pkg = Data("offline test".utf8)
+        let pub = updateKey.publicKey.rawRepresentation
+        if let sig = try? updateKey.signature(for: UpdateSignature.message(version: "1.2.3", package: pkg)) {
+            check(UpdateSignature.verify(version: "1.2.3", package: pkg, signature: sig, publicKey: pub)
+                  && !UpdateSignature.verify(version: "1.2.4", package: pkg, signature: sig, publicKey: pub)
+                  && !UpdateSignature.verify(version: "1.2.3", package: Data(), signature: sig, publicKey: pub),
+                  "signed update binds version and package", into: &failures)
+        } else { failures.append("test update signing") }
+        check(UpdateSignature.newerVersion("v0.10.0", than: "0.9.9") == "0.10.0"
+              && UpdateSignature.newerVersion("v0.9.9", than: "0.9.9") == nil
+              && UpdateSignature.newerVersion("v1.0.0-beta", than: "0.9.9") == nil,
+              "only newer stable releases", into: &failures)
+        check(VoiceController.amplify([0, 18000, -30000, 123], gain: 2) == [0, 32767, -32768, 246],
+              "microphone gain saturates without wrapping", into: &failures)
         if case .sniff(true) = CaptureMessage.parse("L 1"),
            case .sniff(false) = CaptureMessage.parse("L 0"),
            CaptureMessage.parse("L 2") == nil {} else { failures.append("target link modes") }
@@ -24,6 +67,33 @@ enum SelfTest {
         link.update(down, now: 10)
         link.update(down, now: 129)
         check(!link.active(at: 130), "stuck mic watchdog", into: &failures)
+        check(iprc_event_sender_available() != 0,
+              "wake guard can resolve the HID sender APIs on this system", into: &failures)
+        let remoteAddress = "AABBCCDDEEFF"
+        check(RemoteWakeKeyGuard.matches(vendor: 0x0A5C, product: 0x8502, name: "IPRC1000",
+              transport: "Bluetooth", serial: "aa:bb:cc:dd:ee:ff", address: remoteAddress) == true,
+              "wake guard attributes the exact remote independently of connection readiness", into: &failures)
+        check(RemoteWakeKeyGuard.matches(vendor: 0x0A5C, product: 0x8502, name: "IPRC1000",
+              transport: "Bluetooth", serial: "AA:BB:CC:DD:EE:F0", address: remoteAddress) == false
+              && RemoteWakeKeyGuard.matches(vendor: 0x0A5C, product: 0x8502, name: "IPRC1000",
+              transport: "USB", serial: "AA:BB:CC:DD:EE:FF", address: remoteAddress) == false
+              && RemoteWakeKeyGuard.matches(vendor: 0x05AC, product: 0x8502, name: "IPRC1000",
+              transport: "Bluetooth", serial: "AA:BB:CC:DD:EE:FF", address: remoteAddress) == false
+              && RemoteWakeKeyGuard.matches(vendor: 0x0A5C, product: 0x8502, name: "IPRC1000",
+              transport: "Bluetooth", serial: nil, address: remoteAddress) == nil,
+              "wake guard leaves other remotes, USB devices, and unverified senders untouched", into: &failures)
+        let wakeSequence: [CGEventType] = [.keyDown, .keyDown, .keyDown, .keyUp]
+        let wakeActions = wakeSequence.map {
+            RemoteWakeKeyGuard.action(type: $0, senderID: 42, target: true, marker: 0)
+        }
+        check(wakeActions == [.release, .release, .release, .pass],
+              "a cold-wake press and stale repeats are neutralized even when HID owns the eventual release", into: &failures)
+        check(RemoteWakeKeyGuard.action(type: .keyDown, senderID: 43, target: false, marker: 0) == .pass
+              && RemoteWakeKeyGuard.action(type: .keyUp, senderID: 43, target: false, marker: 0) == .pass
+              && RemoteWakeKeyGuard.action(type: .keyDown, senderID: 0, target: true, marker: 0) == .pass
+              && RemoteWakeKeyGuard.action(type: .keyDown, senderID: 42, target: true,
+                  marker: RemoteKeyCode.syntheticMarker) == .pass,
+              "wake guard preserves other keyboards, unattributed events, and mapped shortcuts", into: &failures)
         var warmup = VoiceWarmup()
         do {
             let first = try warmup.append([1, 2])
@@ -224,7 +294,13 @@ enum SelfTest {
             migrated.selectProfile(secondProfileID)
             check(migrated.values[.heart] == shortcut,
                   "profile switching preserves bindings", into: &failures)
+            migrated.set(shortcut, key: .back, gesture: .double)
+            migrated.set(shortcut, key: .heart, gesture: .long)
+            migrated.assign("test.app", to: firstProfileID)
             let reloaded = MappingStore(defaults: defaults)
+            check(reloaded.profile(for: "test.app")?.id == firstProfileID &&
+                  reloaded.profile(for: "other")?.id == secondProfileID &&
+                  reloaded.binding(.heart, for: .long) == shortcut, "application profiles and gestures", into: &failures)
             check(reloaded.profiles.count == 3 && reloaded.values[.heart] == shortcut,
                   "profile collection persistence", into: &failures)
             if let exported = try? migrated.exportActiveProfileData() {
@@ -234,6 +310,7 @@ enum SelfTest {
                     try? destination.importIntoActiveProfile(exported)
                     check(destination.profiles.count == 2 && destination.values[.heart] == shortcut,
                           "active profile export and replacement import", into: &failures)
+                    check(destination.binding(.back, for: .double) == shortcut, "gesture export", into: &failures)
                     check(destination.activeProfile?.name == "默认配置组 1",
                           "import preserves selected profile name", into: &failures)
                     importDefaults.removePersistentDomain(forName: importSuite)

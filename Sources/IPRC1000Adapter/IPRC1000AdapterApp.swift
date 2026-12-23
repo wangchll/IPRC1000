@@ -14,6 +14,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let statusPopover = NSPopover()
 
     static func main() {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--capture-service"]) {
+            Darwin.exit(iprc_service_run { address, fd in
+                MainActor.assumeIsolated {
+                    guard let address else { return 64 }
+                    return TemporaryVoiceCapture.run(address: String(cString: address), channel: fd)
+                }
+            })
+        }
         if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--scoped-hci-trace-guard" {
             Darwin.exit(ScopedHCITraceGuard.run())
         }
@@ -86,6 +94,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             requestPermissions: { [weak self] in self?.requestPermissions(nil) },
             quit: { [weak self] in self?.quit(nil) }
         ))
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(leavingSession), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(focusChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         model.start()
         showSettings(nil)
     }
@@ -95,7 +108,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) { model.refreshPermissions() }
+
+    @objc private func focusChanged() { model.cancelGestures() }
+    @objc private func closingSettings() { model.testingKeys = false }
+    @objc private func sleeping() { model.prepareForSleep() }
+    @objc private func waking() { model.resumeAfterSleep() }
+    @objc private func leavingSession() { model.stopDeviceVoice() }
+
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         model.shutdown()
     }
 
@@ -122,6 +144,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.setContentSize(NSSize(width: 1160, height: 760))
             window.center()
             window.isReleasedWhenClosed = false
+            NotificationCenter.default.addObserver(self, selector: #selector(closingSettings),
+                name: NSWindow.willCloseNotification, object: window)
             settingsWindow = window
         }
         statusPopover.performClose(sender)
@@ -129,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func requestPermissions(_ sender: Any?) { model.requestPermissions() }
+    @objc private func requestPermissions(_ sender: Any?) { showSettings(nil); model.showSetup = true }
     @objc private func quit(_ sender: Any?) { NSApp.terminate(nil) }
 }
 
@@ -386,7 +410,10 @@ private struct StatusPopoverView: View {
 
             HStack {
                 Button("打开设置", action: openSettings).buttonStyle(.borderedProminent)
-                Button("检查权限", action: requestPermissions)
+                Button("设置向导", action: requestPermissions)
+                Button(model.stoppingAudio ? "正在停止…" : model.deviceAudioEnabled ? "停止语音" : "开启语音") {
+                    if model.deviceAudioEnabled { model.stopDeviceAudio() } else { model.startDeviceVoice() }
+                }.disabled(!model.permissionsReady || model.stoppingAudio || model.testingKeys)
                 Spacer()
                 Button("退出", action: quit).foregroundStyle(.secondary)
             }
@@ -426,14 +453,20 @@ private struct StatusPopoverView: View {
 
 private enum SettingsSection: String, CaseIterable, Identifiable {
     case overview = "总览"
+    case remote = "遥控器"
     case mapping = "按键映射"
-    case diagnostics = "连接诊断"
+    case voice = "语音输入"
+    case general = "通用"
+    case diagnostics = "诊断"
 
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .overview: "square.grid.2x2"
+        case .remote: "av.remote"
         case .mapping: "switch.2"
+        case .voice: "mic"
+        case .general: "gearshape"
         case .diagnostics: "waveform.path.ecg"
         }
     }
@@ -442,6 +475,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var mappings: MappingStore
+    @State private var gesture: MappingStore.Gesture = .single
     @State private var editingKey: RemoteKey?
     @State private var editingVoiceShortcut = false
     @State private var section: SettingsSection = .overview
@@ -474,12 +508,13 @@ struct SettingsView: View {
                 detailView
             }
         }
+        .sheet(isPresented: $model.showSetup) { SetupGuide(model: model) }
         .sheet(item: $editingKey) { key in
             KeyboardPickerView(
                 remoteKey: key,
-                current: mappings.values[key] ?? .none
+                current: mappings.binding(key, for: gesture)
             ) { binding in
-                mappings.values[key] = binding
+                mappings.set(binding, key: key, gesture: gesture)
             }
         }
         .sheet(isPresented: $editingVoiceShortcut) {
@@ -514,7 +549,7 @@ struct SettingsView: View {
                 Spacer()
             }
 
-            HStack(spacing: 6) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 6) {
                 ForEach(SettingsSection.allCases) { item in
                     Button {
                         section = item
@@ -568,8 +603,14 @@ struct SettingsView: View {
             switch section {
             case .overview:
                 pageHeader("功能总览", subtitle: "遥控器与适配功能的实时状态", icon: "slider.horizontal.3")
+            case .remote:
+                pageHeader("遥控器", subtitle: "蓝牙配对、按键测试和独占接管", icon: "av.remote")
             case .mapping:
                 pageHeader("按键映射", subtitle: "每个配置组独立保存按键动作", icon: "switch.2")
+            case .voice:
+                pageHeader("语音输入", subtitle: "选择输入工具、调整音量并试说", icon: "mic")
+            case .general:
+                pageHeader("通用设置", subtitle: "系统权限、按需服务与软件更新", icon: "gearshape")
             case .diagnostics:
                 pageHeader("连接诊断", subtitle: "查看按键、蓝牙语音与虚拟麦克风状态", icon: "waveform.path.ecg")
             }
@@ -577,8 +618,14 @@ struct SettingsView: View {
             switch section {
             case .overview:
                 ScrollView { overviewView }
+            case .remote:
+                ScrollView { RemoteConnection(model: model, guided: false) }
             case .mapping:
                 mappingView
+            case .voice:
+                ScrollView { voiceSettings }
+            case .general:
+                ScrollView { GeneralSettings(model: model) }
             case .diagnostics:
                 ScrollView { diagnosticsView }
             }
@@ -591,6 +638,18 @@ struct SettingsView: View {
 
     private var overviewView: some View {
         VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                Button("设置向导") { model.showSetup = true }
+                Spacer()
+                Button("语音设置") { section = .voice }
+                Button(model.stoppingAudio ? "正在停止…" : model.deviceAudioEnabled ? "停止语音" : "开启语音输入") {
+                    if model.deviceAudioEnabled { model.stopDeviceAudio() } else { model.startDeviceVoice() }
+                }.buttonStyle(.borderedProminent).disabled(!model.permissionsReady || model.stoppingAudio || model.testingKeys)
+            }
+            PermissionRows(model: model)
+            MicReadiness(model: model)
+            ReleaseCheck(update: model.update)
+            Text(model.deviceVoiceStatus).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
                 dashboardCard(
                     "设备连接", icon: "av.remote.fill", tint: .green,
@@ -604,13 +663,13 @@ struct SettingsView: View {
                 )
                 dashboardCard(
                     "遥控器语音", icon: "waveform", tint: .orange,
-                    status: model.voiceReady ? "正在接收音频" : "语音通道未就绪",
+                    status: model.voiceReady ? "正在接收音频" : (model.deviceAudioEnabled ? "等待说话" : "语音未开启"),
                     detail: model.voiceStatus, ready: model.voiceReady
                 )
                 dashboardCard(
                     "输入与权限", icon: "checkmark.shield.fill", tint: .purple,
-                    status: model.hidReady ? "输入监控已就绪" : "需要检查权限",
-                    detail: "仅拦截 IPRC1000，不影响其他键盘", ready: model.hidReady
+                    status: model.permissionsReady ? "输入监控和辅助功能已允许" : "需要检查权限",
+                    detail: "仅拦截 IPRC1000，不影响其他键盘", ready: model.permissionsReady
                 )
             }
 
@@ -620,8 +679,7 @@ struct SettingsView: View {
                 Text(model.lastKey == "—" ? "等待遥控器输入" : model.lastKey).fontWeight(.semibold)
                 Spacer()
                 if model.lastKey != "—" {
-                    let binding = model.lastRemoteKey.flatMap { mappings.values[$0] }
-                    Text(binding?.kind == KeyBinding.Kind.none ? "已检测，未映射" : "已转译")
+                    Text("已检测")
                         .font(.caption.bold()).foregroundStyle(.green)
                 }
             }
@@ -634,10 +692,31 @@ struct SettingsView: View {
     private var mappingView: some View {
         VStack(alignment: .leading, spacing: 14) {
             mappingToolbar
+            HStack {
+                Picker("动作", selection: $gesture) {
+                    ForEach(MappingStore.Gesture.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).frame(width: 240)
+                Spacer()
+                Menu("应用关联") {
+                    Button("选择应用并关联当前组…") {
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [.applicationBundle]
+                        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+                        if panel.runModal() == .OK, let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier {
+                            mappings.assign(id, to: mappings.activeProfileID)
+                        }
+                    }
+                    ForEach(mappings.appProfiles.keys.sorted(), id: \.self) { id in
+                        Button("解除 \(id) · \(mappings.profile(for: id)?.name ?? "")") {
+                            mappings.assign(id, to: nil)
+                        }
+                    }
+                }.fixedSize()
+            }
 
             ScrollView {
                 LazyVStack(spacing: 8) {
-                    ForEach(filteredRemoteKeys) { key in
+                    ForEach(filteredRemoteKeys.filter { gesture == .single || ($0 != .microphone && $0 != .unknown16) }) { key in
                         Button {
                             if key != .unknown16 { editingKey = key }
                         } label: {
@@ -649,7 +728,7 @@ struct SettingsView: View {
                                         .font(.caption.monospaced()).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Text(key == .unknown16 ? "切换到下一配置组" : (mappings.values[key] ?? .none).title)
+                                Text(key == .unknown16 ? "切换到下一配置组" : mappings.binding(key, for: gesture).title)
                                     .font(.system(.body, design: .rounded).weight(.medium))
                                     .lineLimit(1).foregroundStyle(.primary)
                                 Image(systemName: key == .unknown16 ? "arrow.triangle.2.circlepath" : "chevron.right")
@@ -831,10 +910,10 @@ struct SettingsView: View {
                 Label("设备接管", systemImage: "av.remote.fill").font(.headline)
                 HStack {
                     Button("启用独占按键适配") { model.startKeyboardAdaptation() }
-                        .disabled(model.deviceVoiceActive)
+                        .disabled(model.deviceVoiceActive || !model.permissionsReady)
                     Button("停止接管") { model.stopDeviceVoice() }
                 }
-                Text("仅接管目标遥控器按键。语音无需 PacketLogger 或蓝牙描述文件，不安装常驻服务。")
+                Text("仅接管目标遥控器按键。语音无需 PacketLogger 或蓝牙描述文件，可在通用设置中注册按需服务。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(16)
@@ -845,15 +924,15 @@ struct SettingsView: View {
                 Label("蓝牙语音", systemImage: "mic.fill").font(.headline)
                 HStack {
                     Button("启用蓝牙语音输入") { model.startDeviceVoice() }
-                        .disabled(model.deviceAudioEnabled)
+                        .disabled(model.deviceAudioEnabled || !model.permissionsReady)
                     Button("停止语音") { model.stopDeviceAudio() }
-                        .disabled(!model.deviceAudioEnabled)
+                        .disabled(!model.deviceAudioEnabled || model.stoppingAudio)
                     Button("重试音频接收") { model.retryDeviceAudio() }
-                        .disabled(!model.deviceAudioEnabled)
+                        .disabled(!model.deviceAudioEnabled || model.stoppingAudio)
                 }
                 #if DEBUG
                 Button("验证免描述文件接收（限时5分钟）") { model.startScopedDeviceVoice() }
-                    .disabled(model.deviceAudioEnabled)
+                    .disabled(model.deviceAudioEnabled || !model.permissionsReady)
                 #endif
                 Text("启用语音期间临时开启本机蓝牙诊断，仅处理目标遥控器音频；不写抓包文件，停止语音或退出后恢复。正常输入持续到主动停止。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -880,8 +959,13 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
 
+        }
+    }
+
+    private var voiceSettings: some View {
+        VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                Label("光标处语音输入", systemImage: "text.cursor").font(.headline)
+                Label("输入方式", systemImage: "text.cursor").font(.headline)
                 Picker("识别方式", selection: $model.inputProvider) {
                     ForEach(VoiceInputProvider.allCases) { provider in
                         Text(provider.title).tag(provider)
@@ -892,14 +976,13 @@ struct SettingsView: View {
                         Button("输入法快捷键：\(model.externalShortcut.title)") { editingVoiceShortcut = true }
                         Toggle("松开时再次发送（开关式快捷键）", isOn: $model.externalShortcutToggles)
                     }
-                    Text("微信麦克风请选择“自动检测”。说话时临时切换输入源与 BlackHole，音频排空后恢复默认麦克风和原输入源。外部服务是否联网由该输入法决定。")
+                    WeChatGuide()
+                    Text("微信麦克风请选择“自动检测”。说话时临时切换输入源与虚拟麦克风，音频排空后恢复默认麦克风和原输入源。外部服务是否联网由该输入法决定。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
-                    Button("启用光标处语音输入") { model.enableTranscription() }
-                        .disabled(model.inputRequested || !model.deviceAudioEnabled)
                     Button("停用输入") { model.stopVoiceInput() }
-                    Button("打开浏览器测试光标输入") { model.testCursorInput() }
+                    if model.inputProvider != .microphoneOnly { Button("打开浏览器测试光标输入") { model.testCursorInput() } }
                 }
                 Text(model.transcriptionStatus).font(.caption)
                 Text(model.cursorInputStatus).font(.callout).textSelection(.enabled)
@@ -910,13 +993,15 @@ struct SettingsView: View {
             .padding(16)
             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
 
+            if model.inputProvider != .systemSpeech { MicReadiness(model: model) }
+            VoiceTest(model: model)
             DisclosureGroup("使用方式") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("1. 保持本 App 在菜单栏运行。")
                     Text("2. 仅使用按键时，点击“启用独占按键适配”。语音输入先选择识别方式，再点击“启用蓝牙语音输入”。")
                     Text("3. 点击目标输入框，按住遥控器麦克风键说话，松开结束。微信语音输入的麦克风使用“自动检测”。")
-                    Text("如仅用于通话或录音，请把目标软件的麦克风选为“BlackHole 2ch”。")
-                    Text("不要同时把系统扬声器输出设为 BlackHole，否则你会听不到声音；如需监听，请另建多输出设备。")
+                    Text("如仅用于通话或录音，请把目标软件的麦克风选为“IPRC1000 Mic”（旧版为 BlackHole 2ch）。")
+                    Text("不要同时把系统扬声器输出设为虚拟麦克风，否则你会听不到声音；如需监听，请另建多输出设备。")
                         .foregroundStyle(.orange)
                 }
                     .font(.callout)

@@ -342,12 +342,16 @@ final class MappingStore: ObservableObject {
         let id: UUID
         var name: String
         var values: [RemoteKey: KeyBinding]
+        var doubleTap: [RemoteKey: KeyBinding] = [:]
+        var longPress: [RemoteKey: KeyBinding] = [:]
     }
 
     private struct StoredProfile: Codable {
         let id: UUID
         var name: String
         var bindings: [String: KeyBinding]
+        var doubleTap: [RemoteKey: KeyBinding]?
+        var longPress: [RemoteKey: KeyBinding]?
     }
 
     private struct ConfigurationFile: Codable {
@@ -375,6 +379,7 @@ final class MappingStore: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.userDefaults = defaults
+        appProfiles = defaults.dictionary(forKey: "applicationProfiles") as? [String: String] ?? [:]
         if let data = defaults.data(forKey: "mappingProfilesV1"),
            let stored = try? JSONDecoder().decode([StoredProfile].self, from: data),
            !stored.isEmpty {
@@ -431,6 +436,39 @@ final class MappingStore: ObservableObject {
 
     var activeProfile: Profile? { profiles.first(where: { $0.id == activeProfileID }) }
 
+    enum Gesture: String, CaseIterable {
+        case single = "单击", double = "双击", long = "长按"
+    }
+
+    func binding(_ key: RemoteKey, for gesture: Gesture) -> KeyBinding {
+        switch gesture {
+        case .single: values[key] ?? .none
+        case .double: activeProfile?.doubleTap[key] ?? .none
+        case .long: activeProfile?.longPress[key] ?? .none
+        }
+    }
+
+    func set(_ binding: KeyBinding, key: RemoteKey, gesture: Gesture) {
+        guard let i = profiles.firstIndex(where: { $0.id == activeProfileID }) else { return }
+        if gesture == .single { values[key] = binding; return }
+        let action = binding.kind == .none ? nil : binding
+        if gesture == .double { profiles[i].doubleTap[key] = action }
+        else { profiles[i].longPress[key] = action }
+        save()
+    }
+
+    @Published private(set) var appProfiles: [String: String] = [:]
+    func assign(_ bundle: String, to id: UUID?) {
+        appProfiles[bundle] = id?.uuidString
+        userDefaults.set(appProfiles, forKey: "applicationProfiles")
+    }
+
+    func profile(for bundle: String?) -> Profile? {
+        if let bundle, let id = appProfiles[bundle],
+           let profile = profiles.first(where: { $0.id.uuidString == id }) { return profile }
+        return activeProfile
+    }
+
     func selectProfile(_ id: UUID) {
         guard profiles.contains(where: { $0.id == id }) else { return }
         activeProfileID = id
@@ -462,6 +500,7 @@ final class MappingStore: ObservableObject {
     func deleteActiveProfile() {
         guard profiles.count > 1,
               let index = profiles.firstIndex(where: { $0.id == activeProfileID }) else { return }
+        for (bundle, id) in appProfiles where id == activeProfileID.uuidString { assign(bundle, to: nil) }
         profiles.remove(at: index)
         activeProfileID = profiles[min(index, profiles.count - 1)].id
     }
@@ -479,10 +518,18 @@ final class MappingStore: ObservableObject {
         guard file.version == 1, let stored = file.profiles.first else {
             throw ConfigurationError.invalidFile
         }
+        replaceGestures(stored.doubleTap ?? [:], stored.longPress ?? [:])
         values = Self.profile(from: stored).values
     }
 
+    private func replaceGestures(_ double: [RemoteKey: KeyBinding], _ long: [RemoteKey: KeyBinding]) {
+        guard let i = profiles.firstIndex(where: { $0.id == activeProfileID }) else { return }
+        profiles[i].doubleTap = double
+        profiles[i].longPress = long
+    }
+
     func reset() {
+        replaceGestures([:], [:])
         values = activeProfile?.name == "Codex 编程" ? Self.codexDefaults : Self.defaults
     }
 
@@ -504,7 +551,8 @@ final class MappingStore: ObservableObject {
         StoredProfile(
             id: profile.id,
             name: profile.name,
-            bindings: Dictionary(uniqueKeysWithValues: profile.values.map { (String($0.key.rawValue), $0.value) })
+            bindings: Dictionary(uniqueKeysWithValues: profile.values.map { (String($0.key.rawValue), $0.value) }),
+            doubleTap: profile.doubleTap, longPress: profile.longPress
         )
     }
 
@@ -515,7 +563,7 @@ final class MappingStore: ObservableObject {
                 values[remoteKey] = binding
             }
         }
-        return Profile(id: stored.id, name: stored.name, values: values)
+        return Profile(id: stored.id, name: stored.name, values: values, doubleTap: stored.doubleTap ?? [:], longPress: stored.longPress ?? [:])
     }
 
     private static func codexProfile() -> Profile {

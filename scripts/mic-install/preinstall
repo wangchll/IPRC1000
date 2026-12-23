@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+driver="$3/Library/Audio/Plug-Ins/HAL/IPRC1000Mic.driver"
+snapshot="$(dirname "$0")/before"
+if /usr/bin/codesign --verify --strict "$driver" 2>/dev/null; then
+    /usr/bin/shasum -a 256 "$driver/Contents/MacOS/IPRC1000Mic" "$driver/Contents/Info.plist" > "$snapshot"
+fi

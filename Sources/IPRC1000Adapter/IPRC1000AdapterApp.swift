@@ -77,10 +77,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
             button.image = StatusIcon.make()
-            button.title = " IPRC"
+            button.imagePosition = .imageOnly
+            button.setAccessibilityLabel("IPRC1000 遥控器适配")
             button.toolTip = "IPRC1000 遥控器适配"
             button.target = self
             button.action = #selector(toggleStatusPopover(_:))
@@ -164,41 +165,25 @@ private enum StatusIcon {
             NSColor.black.setFill()
 
             let remote = NSBezierPath(
-                roundedRect: NSRect(x: 5, y: 1, width: 8, height: 11),
-                xRadius: 2.5,
-                yRadius: 2.5
+                roundedRect: NSRect(x: 4, y: 0.5, width: 10, height: 13.5),
+                xRadius: 5, yRadius: 5
             )
-            remote.lineWidth = 1.4
-            remote.stroke()
-
-            NSBezierPath(
-                roundedRect: NSRect(x: 7.6, y: 5.4, width: 2.8, height: 4.2),
-                xRadius: 1.4,
-                yRadius: 1.4
-            ).fill()
-            let micArc = NSBezierPath()
-            micArc.move(to: NSPoint(x: 6.8, y: 7.2))
-            micArc.curve(
-                to: NSPoint(x: 11.2, y: 7.2),
-                controlPoint1: NSPoint(x: 6.8, y: 4.7),
-                controlPoint2: NSPoint(x: 11.2, y: 4.7)
-            )
-            micArc.lineWidth = 1.1
-            micArc.lineCapStyle = .round
-            micArc.stroke()
-
-            for (inset, y) in [(0.0, 13.1), (-1.6, 15.1)] {
-                let wave = NSBezierPath()
-                wave.move(to: NSPoint(x: 6 + inset, y: y))
-                wave.curve(
-                    to: NSPoint(x: 12 - inset, y: y),
-                    controlPoint1: NSPoint(x: 7.5, y: y + 1.4),
-                    controlPoint2: NSPoint(x: 10.5, y: y + 1.4)
-                )
-                wave.lineWidth = 1.2
-                wave.lineCapStyle = .round
-                wave.stroke()
+            remote.windingRule = .evenOdd
+            for x in [6.0, 10.0] {
+                remote.appendRoundedRect(NSRect(x: x, y: 9, width: 2, height: 2.5),
+                                         xRadius: 1, yRadius: 1)
             }
+            remote.appendOval(in: NSRect(x: 7, y: 3, width: 4, height: 4))
+            remote.fill()
+
+            let signal = NSBezierPath()
+            signal.move(to: NSPoint(x: 6, y: 15.5))
+            signal.curve(to: NSPoint(x: 12, y: 15.5),
+                         controlPoint1: NSPoint(x: 7.5, y: 17),
+                         controlPoint2: NSPoint(x: 10.5, y: 17))
+            signal.lineWidth = 1.5
+            signal.lineCapStyle = .round
+            signal.stroke()
             return true
         }
         image.isTemplate = true
@@ -566,6 +551,7 @@ struct SettingsView: View {
                             section == item ? Color.blue.opacity(0.13) : .clear,
                             in: RoundedRectangle(cornerRadius: 13)
                         )
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }

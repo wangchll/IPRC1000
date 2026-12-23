@@ -7,10 +7,22 @@ remove_bundle() {
     /bin/rm -rf "$1"
 }
 # Never tear down an active recording or privileged session mid-cleanup.
-if /usr/bin/pgrep -x IPRC1000Adapter >/dev/null; then
-    echo "请先停止接管并退出 IPRC1000 Adapter，再重新卸载。" >&2
-    exit 1
-fi
+remaining=15
+while true; do
+    status=0
+    /usr/bin/pgrep -x IPRC1000Adapter >/dev/null || status=$?
+    case "$status" in
+        1) break ;;
+        0) ;;
+        *) echo "无法确认 IPRC1000 进程状态，已停止卸载。" >&2; exit 1 ;;
+    esac
+    if [ "$remaining" -eq 0 ]; then
+        echo "请在所有登录账户中停止接管并退出 IPRC1000 Adapter，等待后台采集结束后重试。" >&2
+        exit 1
+    fi
+    sleep 1
+    remaining=$((remaining - 1))
+done
 if /bin/launchctl print system/local.iprc1000.capture >/dev/null 2>&1; then
     /bin/launchctl bootout system/local.iprc1000.capture
 fi

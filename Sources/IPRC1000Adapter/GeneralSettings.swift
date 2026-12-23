@@ -15,6 +15,7 @@ struct GeneralSettings: View {
     @State private var probing = false
     @State private var report = ""
     @State private var preparing = false
+    @State private var uninstalling = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -52,29 +53,66 @@ struct GeneralSettings: View {
                     if !error.isEmpty { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
                 }.padding(10)
             }
-            Button("准备卸载或更换签名版本") { preparing = true }
-                .disabled(model.authorizing || probing)
-                .alert("停止接管并清理注册？", isPresented: $preparing) {
-                    Button("取消", role: .cancel) {}
-                    Button("继续") {
-                        model.stopDeviceVoice()
-                        do {
-                            for service in [CaptureRegistration.service, SMAppService.mainApp]
-                            where service.status == .enabled || service.status == .requiresApproval {
-                                try service.unregister()
-                            }
-                            error = ""
-                            report = "已清理注册，请退出应用后运行安装包或卸载包。"
-                        } catch { self.error = error.localizedDescription }
-                        refresh()
+            HStack {
+                Button("准备更换签名版本") { preparing = true }
+                    .alert("停止接管并清理注册？", isPresented: $preparing) {
+                        Button("取消", role: .cancel) {}
+                        Button("继续") { prepare(uninstall: false) }
+                    } message: { Text("这会关闭登录启动并取消按需服务注册，保留映射与个人设置。") }
+                Spacer()
+                Button("卸载 IPRC1000…", role: .destructive) { uninstalling = true }
+                    .alert("卸载 IPRC1000？", isPresented: $uninstalling) {
+                        Button("取消", role: .cancel) {}
+                        Button("继续卸载", role: .destructive) { prepare(uninstall: true) }
+                    } message: {
+                        Text("请先结束通话和录音。继续后将停止接管、关闭登录启动、取消按需服务注册并退出应用。在系统安装器中点击「安装」并授权后，将移除应用和 IPRC1000 Mic，音频可能短暂中断。保留按键配置和已有的 BlackHole。若在安装器中取消，需手动重新启用服务和登录启动。")
                     }
-                } message: { Text("这会关闭登录启动并取消按需服务注册，保留映射与个人设置。") }
+            }.disabled(model.authorizing || probing)
             Text("切换签名版本后，请重新检查输入监控、辅助功能及按需服务。")
                 .font(.caption).foregroundStyle(.secondary)
             ReleaseCheck(update: model.update)
         }
         .onAppear(perform: refresh)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+    }
+
+    private func prepare(uninstall: Bool) {
+        error = ""
+        report = ""
+        var package: URL?
+        defer { refresh() }
+        do {
+            if uninstall {
+                guard Bundle.main.bundlePath == "/Applications/IPRC1000 Adapter.app",
+                      let source = Bundle.main.url(forResource: "IPRC1000-Uninstaller", withExtension: "pkg") else {
+                    error = "请从应用程序目录打开完整安装版，或使用发布页的独立卸载包。"
+                    return
+                }
+                // Installer needs the package to remain accessible after deleting the app.
+                let copy = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("IPRC1000-Uninstaller-\(UUID().uuidString).pkg")
+                try FileManager.default.copyItem(at: source, to: copy)
+                package = copy
+            }
+            model.stopDeviceVoice()
+            for service in [CaptureRegistration.service, SMAppService.mainApp]
+            where service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
+            }
+            guard let package else {
+                report = "已清理注册，请退出应用后运行新版安装包。"
+                return
+            }
+            guard NSWorkspace.shared.open(package) else {
+                try? FileManager.default.removeItem(at: package)
+                error = "无法打开系统安装器。已停止接管并清理注册，请使用独立卸载包。"
+                return
+            }
+            NSApp.terminate(nil)
+        } catch {
+            if let package { try? FileManager.default.removeItem(at: package) }
+            self.error = error.localizedDescription
+        }
     }
 
     private func refresh() {

@@ -46,7 +46,7 @@ IPRC1000_PACKAGE_VARIANT=Local IPRC1000_CODE_SIGN_IDENTITY="本机签名身份" 
 
 协议和当前路径见 [VOICE_PROTOCOL](VOICE_PROTOCOL.md)、[VOICE_IMPLEMENTATION](VOICE_IMPLEMENTATION.md)。日期命名的实验记录保留历史证据，其旧依赖与结论不代表当前发布行为。
 
-## 0.7.2 通用 PKG
+## 0.7.6 通用 PKG
 
 在 Apple Silicon 上执行以下命令，按本机环境指定 SDK 和代码签名身份。
 
@@ -55,7 +55,7 @@ IPRC1000_SDK_PATH=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \
 IPRC1000_CODE_SIGN_IDENTITY="本机证书指纹" scripts/package-installer.sh
 ```
 
-脚本使用临时目录分别构建 arm64 和 x86_64 主程序及微信组件。应用、微信组件与虚拟麦克风均为通用二进制。输出在 dist/0.7.2，包含 GitHub-AdHoc 和 Local 两个安装包、通用卸载包与 SHA256SUMS。两份安装包内的代码按变体签名，外层 PKG 无 Installer 签名。
+脚本使用临时目录分别构建 arm64 和 x86_64 主程序及微信组件。应用、微信组件与虚拟麦克风均为通用二进制。输出在 dist/0.7.6，包含 GitHub-AdHoc 和 Local 两个安装包、通用卸载包与 SHA256SUMS。两份安装包内的代码按变体签名，外层 PKG 无 Installer 签名。
 
 驱动源码包取自 BlackHole 0.7.3 的 BlackHole 目录及 LICENSE、VERSION。构建参数见 scripts/build-mic.sh。Tools/MicrophoneSelfTest 直接加载驱动测试名称、UID 与双声道读写，无需安装。正式发布前还需验证以下场景。
 

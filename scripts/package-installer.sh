@@ -31,6 +31,8 @@ if [[ -n "$update_key" ]]; then
         Sources/IPRC1000Adapter/UpdateSignature.swift -o "$work/sign-update"
     "$work/sign-update" public "$update_key" "$app/Contents/Resources/Update.pub"
 fi
+pkgbuild --nopayload --identifier local.iprc1000.uninstall --version "$version" --scripts scripts/uninstall "$out/IPRC1000-Uninstaller.pkg"
+cp "$out/IPRC1000-Uninstaller.pkg" "$app/Contents/Resources/"
 for variant in GitHub-AdHoc Local; do
     if [[ $variant == Local ]]; then export IPRC1000_CODE_SIGN_IDENTITY="$identity"; fi
     mkdir -p "$work/app-install"
@@ -60,6 +62,7 @@ for variant in GitHub-AdHoc Local; do
     fi
     pkgutil --expand-full "$pkg" "$work/$variant"
     installed="$work/$variant/app.pkg/Payload/Applications/IPRC1000 Adapter.app"
+    cmp "$out/IPRC1000-Uninstaller.pkg" "$installed/Contents/Resources/IPRC1000-Uninstaller.pkg"
     for bundle in "$installed" "$installed/Contents/Resources/WeChatInputHelper.app" "$work/$variant/mic.pkg/Payload/Library/Audio/Plug-Ins/HAL/IPRC1000Mic.driver"; do
         codesign --verify --all-architectures --deep --strict "$bundle"
         if [[ $variant == Local ]]; then
@@ -69,5 +72,4 @@ for variant in GitHub-AdHoc Local; do
         fi
     done
 done
-pkgbuild --nopayload --identifier local.iprc1000.uninstall --version "$version" --scripts scripts/uninstall "$out/IPRC1000-Uninstaller.pkg"
 (cd "$out" && shasum -a 256 IPRC1000-*.pkg > SHA256SUMS)

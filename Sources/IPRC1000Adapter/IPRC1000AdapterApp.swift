@@ -112,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) { model.refreshPermissions() }
 
     @objc private func focusChanged() { model.cancelGestures() }
-    @objc private func closingSettings() { model.testingKeys = false }
+    @objc private func closingSettings() { model.permissionGuide.close(); model.testingKeys = false }
     @objc private func sleeping() { model.prepareForSleep() }
     @objc private func waking() { model.resumeAfterSleep() }
     @objc private func leavingSession() { model.stopDeviceVoice() }
@@ -1074,7 +1074,7 @@ struct SettingsView: View {
     }
 }
 
-private struct KeyboardPickerView: View {
+struct KeyboardPickerView: View {
     let remoteKey: RemoteKey
     let onSave: (KeyBinding) -> Void
 

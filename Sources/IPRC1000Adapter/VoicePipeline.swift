@@ -1,3 +1,4 @@
+import CoreAudio
 import CRemoteSupport
 import Foundation
 
@@ -169,6 +170,8 @@ final class VoiceController: @unchecked Sendable {
     private let output = BlackHoleOutput()
     private var stream = ClassicVoiceStream()
     private(set) var outputReady = false
+    var outputRoute: (id: AudioDeviceID, uid: String)? { output.route }
+    var outputRate: Int { Int(output.sampleRate.rounded()) }
     var outputHealthy: Bool { outputReady && output.healthy }
     private var lastArrival: TimeInterval?
     private var timer: Timer?

@@ -10,6 +10,16 @@ import IOKit.hid
 enum SelfTest {
     static func run() -> Bool {
         var failures: [String] = []
+        let area = CGRect(x: 0, y: 24, width: 1440, height: 860)
+        let size = CGSize(width: 300, height: 320)
+        for x in [0, 640] {
+            let window = CGRect(x: x, y: 80, width: 800, height: 780)
+            let card = CGRect(origin: PermissionGuide.origin(beside: window, in: area, size: size), size: size)
+            check(area.contains(card) && !window.intersects(card), "permission guide beside settings", into: &failures)
+        }
+        let second = CGRect(x: -1024, y: -320, width: 1024, height: 720)
+        let fallback = PermissionGuide.origin(beside: second, in: second, size: size)
+        check(second.contains(CGRect(origin: fallback, size: size)), "permission guide on compact display", into: &failures)
         var sockets: [Int32] = [-1, -1]
         if socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 {
             let capture = HCIVoiceInput()
@@ -605,7 +615,15 @@ enum SelfTest {
         check(stream.append(parsed(5), at: 1.02)?.restarted == true && stream.missing == 0,
               "Classic connection generation reset", into: &failures)
 
+        check(SetupGuide.steps(for: nil) == [.purpose, .permissions, .remote, .finish],
+              "keys-only setup omits voice", into: &failures)
+        check(!SetupGuide.steps(for: .systemSpeech).contains(.mic), "local speech skips driver", into: &failures)
+        check(SetupGuide.steps(for: .externalIME).suffix(4) == [.mic, .voice, .test, .finish],
+              "verify mic before voice setup", into: &failures)
+        check(SetupGuide.steps(for: .microphoneOnly).suffix(3) == [.mic, .test, .finish],
+              "mic only skips IME", into: &failures)
         let ring = FloatRingBuffer(capacity: 3)
+        check(ring.renderAge.isInfinite, "unrendered output cannot pass setup", into: &failures)
         ring.write([1, 2, 3, 4])
         var stereo = [Float](repeating: -1, count: 8)
         stereo.withUnsafeMutableBytes { storage in
@@ -613,6 +631,7 @@ enum SelfTest {
                 mNumberChannels: 2, mDataByteSize: UInt32(storage.count), mData: storage.baseAddress
             ))
             ring.render(&list)
+            check(ring.renderAge.isFinite, "valid output callback observed", into: &failures)
         }
         check(stereo == [2, 2, 3, 3, 4, 4, 0, 0],
               "Classic bounded queue duplicates stereo and fills underrun with silence", into: &failures)

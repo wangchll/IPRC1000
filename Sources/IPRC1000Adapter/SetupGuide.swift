@@ -3,14 +3,15 @@ import CoreBluetooth
 import Speech
 
 struct PermissionRows: View {
+    @State private var demo: GuidedPermission?
     @ObservedObject var model: AppModel
 
     var body: some View {
         GroupBox {
             VStack(spacing: 12) {
-                row("输入监控", "接收遥控器按键", model.listeningAllowed, model.requestMonitoring)
+                row("输入监控", "接收遥控器按键", model.listeningAllowed, model.requestMonitoring, guide: .monitoring)
                 Divider()
-                row("辅助功能", "发送快捷键和保护唤醒按键", model.accessibilityAllowed, model.requestAccessibility)
+                row("辅助功能", "发送快捷键和保护唤醒按键", model.accessibilityAllowed, model.requestAccessibility, guide: .accessibility)
                 if model.bluetoothAccess == .denied || model.bluetoothAccess == .restricted {
                     Divider()
                     row("蓝牙", "允许访问蓝牙设备", false) { model.openPrivacy("Bluetooth") }
@@ -19,13 +20,23 @@ struct PermissionRows: View {
         }
     }
 
-    private func row(_ name: String, _ reason: String, _ allowed: Bool, _ request: @escaping () -> Void) -> some View {
+    private func row(_ name: String, _ reason: String, _ allowed: Bool, _ request: @escaping () -> Void,
+                     guide: GuidedPermission? = nil) -> some View {
         HStack {
             Image(systemName: allowed ? "checkmark.circle.fill" : "exclamationmark.circle")
                 .foregroundStyle(allowed ? .green : .orange)
             Text(name).bold()
             Text(reason).foregroundStyle(.secondary)
             Spacer()
+            if let guide {
+                Button { demo = guide } label: {
+                    Label("动画演示", systemImage: "play.circle")
+                }
+                .buttonStyle(.link)
+                .popover(isPresented: Binding(get: { demo == guide }, set: { if !$0 { demo = nil } })) {
+                    PermissionDemo(permission: guide).padding(16)
+                }
+            }
             if allowed { Text("已允许").foregroundStyle(.secondary) }
             else { Button("前往授权", action: request) }
         }
@@ -95,29 +106,104 @@ struct VoiceTest: View {
 
 struct SetupGuide: View {
     @ObservedObject var model: AppModel
-    @State private var step = 0
+    enum Step: String {
+        case purpose = "选择用途", permissions = "系统权限", remote = "连接遥控器"
+        case mic = "虚拟麦克风", voice = "语音配置", test = "试说一句", finish = "完成设置"
+    }
+    static func steps(for provider: VoiceInputProvider?) -> [Step] {
+        var result: [Step] = [.purpose, .permissions, .remote]
+        if let provider {
+            if provider != .systemSpeech { result.append(.mic) }
+            if provider != .microphoneOnly { result.append(.voice) }
+            result.append(.test)
+        }
+        return result + [.finish]
+    }
+
+    @AppStorage("unfinishedSetupPurpose") private var unfinishedPurpose = ""
+    @State private var step: Step = .purpose
     @State private var keysOnly = false
+    @State private var editingShortcut = false
     @State private var keyBaseline = 0
     @State private var audioBaseline = 0
     @State private var confirmed = false
-    private var steps: [String] {
-        ["选择用途", "系统权限", "连接遥控器"] + (keysOnly ? [] : ["语音配置", "试说一句"]) + ["完成设置"]
+    private var steps: [Step] { Self.steps(for: keysOnly ? nil : model.inputProvider) }
+    private var index: Int { steps.firstIndex(of: step) ?? 0 }
+    private var blocker: String? {
+        if step == .purpose { return nil }
+        if !model.permissionsReady { return "请先允许输入监控和辅助功能" }
+        if step == .permissions { return nil }
+        if step == .remote {
+            return model.hidReady && model.keyCount > keyBaseline ? nil : "连接后按一次方向键"
+        }
+        if steps.contains(.mic) && !model.micReady {
+            return model.micPhase == .checking ? "正在验证音频回调…" : "请先检查虚拟麦克风"
+        }
+        if step == .voice && model.inputProvider == .externalIME {
+            if model.externalShortcut.kind != .keyboard { return "请选择键盘快捷键" }
+            if model.externalShortcut.isFunctionOnly && !model.weTypeEnabled { return "请先添加微信输入法" }
+        }
+        if step == .test || step == .finish {
+            if !model.hidReady { return "请重新连接遥控器" }
+            if !keysOnly {
+                if !model.inputEnabled { return "请先开启语音输入" }
+                if model.signalCount <= audioBaseline { return "请按住麦克风试说一句" }
+                if !confirmed { return "请确认试说效果" }
+            }
+        }
+        return nil
+    }
+
+    private var navigation: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
+            Text("IPRC1000").font(.headline).padding(.bottom, 10)
+            ForEach(Array(steps.enumerated()), id: \.element) { position, item in
+                Button {
+                    if position < index { step = item }
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: position < index ? "checkmark.circle.fill" : "\(position + 1).circle")
+                            .foregroundStyle(position < index ? Color.green : Color.secondary)
+                        Text(item.rawValue).fontWeight(item == step ? .semibold : .regular)
+                    }
+                    .padding(9).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(item == step ? Color.accentColor.opacity(0.14) : .clear,
+                                in: RoundedRectangle(cornerRadius: 9))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(position > index)
+                .accessibilityValue(item == step ? "当前步骤" : position < index ? "可返回" : "未开始")
+            }
+            Spacer()
+        }.padding(18).frame(width: 176).background(.thinMaterial)
     }
 
     var body: some View {
+        HStack(spacing: 0) {
+            navigation
+            Divider()
+            page
+        }
+        .frame(width: 824, height: 560)
+    }
+
+    private var page: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Text(steps[step]).font(.title.bold())
+                Text(step.rawValue).font(.title.bold())
                 Spacer()
-                Text("第 \(step + 1) 步，共 \(steps.count) 步").foregroundStyle(.secondary)
+                Text("第 \(index + 1) 步，共 \(steps.count) 步").foregroundStyle(.secondary)
             }
-            ProgressView(value: Double(step + 1), total: Double(steps.count))
+            ProgressView(value: Double(index + 1), total: Double(steps.count))
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if step == steps.count - 1 {
+                    if step == .finish {
                         Label("请确认使用效果", systemImage: "checklist").font(.headline)
                         Text(model.permissionsReady ? "输入监控和辅助功能已允许" : "仍有权限未开启")
                         Text(model.keyCount > keyBaseline ? "已收到遥控器按键" : "尚未收到测试按键")
+                        if steps.contains(.mic) { Label(model.micStatus, systemImage: "mic") }
                         if !keysOnly {
                             Text(model.signalCount > audioBaseline ? "已收到本次试说音频" : "尚未收到试说音频")
                             Text(confirmed ? "已确认测试效果" : "尚未确认试说效果")
@@ -128,43 +214,67 @@ struct SetupGuide: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
+            .id(step)
             Divider()
             HStack {
-                Button("稍后设置") { model.showSetup = false }
+                Button("稍后设置") { unfinishedPurpose = ""; model.showSetup = false }
+                if let blocker {
+                    Text(blocker).font(.callout).foregroundStyle(.secondary)
+                }
                 Spacer()
-                if step > 0 { Button("上一步") { step -= 1 } }
-                Button(step == steps.count - 1 ? "完成" : "下一步") {
-                    if step == steps.count - 1 {
+                if index > 0 { Button("上一步") { step = steps[index - 1] } }
+                Button(step == .finish ? "完成" : "下一步") {
+                    if step == .finish {
+                        unfinishedPurpose = ""
                         UserDefaults.standard.set(true, forKey: "setupCompleted")
                         model.showSetup = false
                     } else {
-                        if step == 1 { keyBaseline = model.keyCount }
-                        if step == 2 && !keysOnly { model.refreshMic() }
-                        if step == 3 { audioBaseline = model.signalCount; confirmed = false }
-                        if step == 0 && keysOnly && model.deviceAudioEnabled { model.stopDeviceAudio() }
-                        step += 1
+                        if step == .purpose && keysOnly && model.deviceAudioEnabled { model.stopDeviceAudio() }
+                        let next = steps[index + 1]
+                        step = next
                     }
-                }.buttonStyle(.borderedProminent)
-                .disabled((step == 1 && !model.permissionsReady)
-                          || (step == 2 && model.keyCount <= keyBaseline)
-                          || (step == 3 && !keysOnly && model.inputProvider != .systemSpeech && !model.micReady)
-                          || (step == 4 && (!confirmed || !model.inputEnabled))
-                          || (step == steps.count - 1 && (!model.permissionsReady || !model.hidReady ||
-                              (!keysOnly && (!confirmed || !model.inputEnabled)))))
+                }.buttonStyle(.borderedProminent).disabled(blocker != nil)
             }
         }
-        .padding(28).frame(width: 640, height: 540)
-        .onAppear { model.refreshPermissions() }
-        .onChange(of: model.hidReady) { _, ready in
-            if !ready { confirmed = false; audioBaseline = model.signalCount; keyBaseline = model.keyCount }
+        .padding(26)
+        .onAppear {
+            model.refreshPermissions()
+            // A system permission prompt or driver repair may require a restart.
+            // Restore the choice, but never carry over old key or audio test results.
+            if step == .purpose && !unfinishedPurpose.isEmpty {
+                keysOnly = unfinishedPurpose == "keys"
+                step = model.permissionsReady ? .remote : .permissions
+            }
         }
-        .onChange(of: model.inputProvider) { _, _ in confirmed = false; audioBaseline = model.signalCount }
-        .onDisappear { model.testingKeys = false }
+        .onChange(of: step) { _, current in
+            if current == .remote { keyBaseline = model.keyCount }
+            if current == .test { audioBaseline = model.signalCount; confirmed = false }
+            if current == .permissions { unfinishedPurpose = keysOnly ? "keys" : model.inputProvider.rawValue }
+            if current == .purpose { unfinishedPurpose = "" }
+        }
+        .onChange(of: model.hidReady) { _, ready in
+            if !ready {
+                confirmed = false
+                audioBaseline = model.signalCount
+                if step == .remote { keyBaseline = model.keyCount }
+            }
+        }
+        .onChange(of: model.inputProvider) { _, _ in
+            confirmed = false
+            audioBaseline = model.signalCount
+            if !steps.contains(step) { step = .purpose }
+        }
+        .sheet(isPresented: $editingShortcut) {
+            KeyboardPickerView(remoteKey: .microphone, current: model.externalShortcut) {
+                model.externalShortcut = $0
+            }
+        }
+        .onDisappear { model.permissionGuide.close(); model.testingKeys = false }
     }
 
     @ViewBuilder private var content: some View {
         switch step {
-        case 0:
+        case .purpose:
             Text("用 IPRC1000 控制 Mac，或按住麦克风说话。")
             Picker("使用方式", selection: Binding(get: {
                 keysOnly ? "keys" : model.inputProvider.rawValue
@@ -179,33 +289,41 @@ struct SetupGuide: View {
                 Text("微信输入法 · 需要虚拟麦克风").tag(VoiceInputProvider.externalIME.rawValue)
                 Text("macOS 本机中文识别 · 无需虚拟麦克风").tag(VoiceInputProvider.systemSpeech.rawValue)
             }.pickerStyle(.radioGroup).labelsHidden()
-        case 1:
+        case .permissions:
             PermissionRows(model: model)
-            Text("从系统设置返回后会自动检查。若系统要求退出并重新打开，请按系统提示操作。")
+            Text("列表里没有应用时，可从浮动引导卡拖入。已有应用时直接打开开关。返回后会自动检查，若系统要求重新打开应用，请按提示操作。")
             Button("重新检测") { model.refreshPermissions() }
-        case 2:
+        case .remote:
             RemoteConnection(model: model, guided: true)
-        case 3:
+        case .mic:
+            Text("遥控器的语音会送到虚拟麦克风，再由输入法或录音软件接收。")
+            MicReadiness(model: model, guided: true)
+            if model.inputProvider == .microphoneOnly {
+                Text("在通话或录音软件的麦克风列表中选择当前就绪的设备。不会更改系统默认输入。")
+            }
+        case .voice:
             if model.inputProvider == .externalIME {
-                MicReadiness(model: model)
                 WeChatGuide()
-                Text(model.weTypeEnabled ? "微信输入法已启用" : "请安装微信输入法，并在系统键盘设置中添加它。")
+                Text(model.weTypeEnabled ? "微信输入法已启用" : "使用 Fn 时，请安装微信输入法并在系统键盘设置中添加。")
                 HStack {
                     Link("下载微信输入法", destination: URL(string: "https://z.weixin.qq.com/")!)
                     Link("键盘设置", destination: URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!)
                 }
-                Label("语音快捷键 · \(model.externalShortcut.title)", systemImage: "keyboard")
+                Button("语音快捷键：\(model.externalShortcut.title)") { editingShortcut = true }
+                Toggle("松开时再次发送（开关式快捷键）", isOn: $model.externalShortcutToggles)
                 Text(model.externalShortcutToggles ? "在微信中选择按一下开始、再按一下结束。" : "在微信中设置按住说话，松开结束。")
                 Label("微信输入法设置 → 语音输入 → 麦克风 → 自动检测", systemImage: "mic.fill")
-                Text("说话时会临时切换默认麦克风。驱动缺失时请安装完整 PKG。")
-            } else if model.inputProvider == .microphoneOnly {
-                MicReadiness(model: model)
-                Text("在通话或录音软件里选择相应麦克风。不会模拟快捷键或更改系统默认输入。")
+                Text("说话时会临时切换默认麦克风。")
+                if !model.micReady { Button("返回检查虚拟麦克风") { step = .mic } }
             } else {
                 Text("首次开启时请允许语音识别，并确保系统已下载中文听写资源。")
             }
-            Text("首次启用接管可能需要管理员认证。语音期间会临时开启系统蓝牙诊断，仅处理目标遥控器音频。")
-        default:
+        case .finish: EmptyView()
+        case .test:
+            Text("首次启用接管可能需要管理员认证。语音期间会临时开启系统蓝牙诊断，仅处理目标遥控器音频。").font(.callout).foregroundStyle(.secondary)
+            if steps.contains(.mic) && !model.micReady {
+                Button("返回检查虚拟麦克风") { step = .mic }
+            }
             VoiceTest(model: model) {
                 audioBaseline = model.signalCount
                 confirmed = false
@@ -261,21 +379,90 @@ struct RemoteConnection: View {
 
 struct MicReadiness: View {
     @ObservedObject var model: AppModel
+    var guided = false
+    @State private var showingGuide = false
+    @State private var confirming = false
+    @State private var waiting = false
+    @State private var openFailed = false
+
+    private var busy: Bool {
+        model.deviceAudioEnabled || model.stoppingAudio || model.authorizing || model.micPhase == .checking
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(model.micStatus, systemImage: model.micReady ? "checkmark.circle.fill" : "mic.slash")
+                if model.micPhase == .checking { ProgressView().controlSize(.small) }
+                else {
+                    Image(systemName: model.micReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(model.micReady ? Color.green : Color.orange)
+                }
+                Text(model.micStatus).font(.headline)
                 Spacer()
-                Button("重新检测") { model.refreshMic() }.disabled(model.deviceAudioEnabled)
+                Button("刷新检测") { model.refreshMic() }.disabled(busy)
             }
-            if let version = model.driverVersion {
-                Text("IPRC1000 Mic 驱动版本 \(version)").font(.caption).foregroundStyle(.secondary)
+            if model.micReady {
+                if model.usingBlackHole {
+                    Text("当前使用 BlackHole 2ch 兼容模式，可继续设置。安装专用驱动后将优先使用 IPRC1000 Mic。")
+                } else if let version = model.driverVersion {
+                    Text("IPRC1000 Mic · 驱动 \(version) · 已验证音频回调").foregroundStyle(.secondary)
+                } else {
+                    Text("系统仍识别该设备，但未找到驱动版本。建议重新安装以便重启后继续使用。")
+                }
+            } else if model.micPhase != .checking {
+                Text(model.micPhase == .missing
+                     ? "微信语音和录音需要虚拟麦克风。仅按键和本机识别可以跳过安装。"
+                     : "请先刷新检测。刚安装或修复过驱动时，可重启 Mac 后再试。")
             }
-            if !model.micReady {
-                Text("仅按键和本机识别无需驱动。安装或修复时，请退出应用，重新运行完整 PKG 并勾选虚拟麦克风。安装可能中断音频。")
-                    .font(.callout)
-                Link("查看安装包", destination: URL(string: "https://github.com/wangchll/IPRC1000/releases/latest")!)
+            if guided || model.micPhase != .checking {
+                HStack {
+                    if !model.micReady || model.usingBlackHole || model.driverVersion == nil {
+                        Button(model.driverVersion == nil ? "安装虚拟麦克风…" : "修复虚拟麦克风…") {
+                            confirming = true
+                        }.buttonStyle(.borderedProminent).disabled(busy)
+                    }
+                    Button(showingGuide ? "收起安装说明" : "安装与使用说明") { showingGuide.toggle() }
+                    if guided || showingGuide {
+                        Link("声音设置", destination: URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension")!)
+                    }
+                }
             }
+            if showingGuide {
+                Text("① 结束通话和录音，打开内置驱动安装包，按系统提示授权。\n② 安装结束后返回这里，确认显示设备名称和采样率。\n③ 微信输入法选「自动检测」，录音或会议软件选上方显示的设备。按住遥控器麦克风试说，确认收到声音。")
+                    .lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+                if model.micReady && !model.usingBlackHole && model.driverVersion != nil {
+                    Button("重新安装驱动…") { confirming = true }.disabled(busy)
+                }
+            }
+            if model.deviceAudioEnabled && (!model.micReady || showingGuide || model.usingBlackHole) {
+                Button("停止语音以检查或安装") { model.stopDeviceAudio() }.disabled(model.stoppingAudio)
+            }
+            if waiting { Text("请在系统安装器中完成安装，返回后将重新检测。") }
+            if openFailed {
+                Text("无法打开内置安装包。请使用相同签名版本的完整安装包，勾选虚拟麦克风。")
+                Link("查看发布页", destination: URL(string: "https://github.com/wangchll/IPRC1000/releases/latest")!)
+            }
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .onAppear { if guided && model.micPhase != .checking { model.refreshMic() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if waiting || (guided && !model.micReady && model.micPhase != .checking) {
+                waiting = false
+                model.refreshMic()
+            }
+        }
+        .alert("安装 IPRC1000 Mic？", isPresented: $confirming) {
+            Button("取消", role: .cancel) {}
+            Button("打开安装器") {
+                guard !busy else { return }
+                guard let url = Bundle.main.url(forResource: "IPRC1000-Mic", withExtension: "pkg"),
+                      NSWorkspace.shared.open(url) else { openFailed = true; return }
+                openFailed = false
+                waiting = true
+            }
+        } message: {
+            Text("仅安装或修复专用虚拟麦克风，保留现有 BlackHole。需要管理员授权，驱动变化时系统播放和录音会短暂中断。请先结束通话和录音。")
         }
     }
 }

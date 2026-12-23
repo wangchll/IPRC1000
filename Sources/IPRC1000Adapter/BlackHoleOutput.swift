@@ -20,11 +20,12 @@ final class FloatRingBuffer: @unchecked Sendable {
     private var readIndex = 0
     private var writeIndex = 0
     private var available = 0
-    private var renderedAt = mach_absolute_time()
+    private var renderedAt: UInt64 = 0
     var renderAge: TimeInterval {
         lock.lock()
         let last = renderedAt
         lock.unlock()
+        guard last != 0 else { return .infinity }
         var scale = mach_timebase_info_data_t()
         mach_timebase_info(&scale)
         return Double(mach_absolute_time() - last) * Double(scale.numer) / Double(scale.denom) / 1e9
@@ -69,9 +70,9 @@ final class FloatRingBuffer: @unchecked Sendable {
         }
         guard lock.try() else { return }
         defer { lock.unlock() }
-        renderedAt = mach_absolute_time()
         let frames = buffers.reduce(Int.max) { min($0, Int($1.mDataByteSize) / (4 * max(1, Int($1.mNumberChannels)))) }
-        guard !buffers.isEmpty else { return }
+        guard !buffers.isEmpty, frames > 0, buffers[0].mData != nil else { return }
+        renderedAt = mach_absolute_time()
         for frame in 0..<frames {
             let value: Float
             if available > 0 {
@@ -120,6 +121,7 @@ struct VoiceResampler {
 final class BlackHoleOutput: @unchecked Sendable {
     private var ring = FloatRingBuffer(capacity: 9600)
     private var resampler = VoiceResampler()
+    private(set) var route: (id: AudioDeviceID, uid: String)?
     private var device: AudioDeviceID = 0
     private var ioProcID: AudioDeviceIOProcID?
     private(set) var sampleRate = 48000.0
@@ -127,13 +129,17 @@ final class BlackHoleOutput: @unchecked Sendable {
     deinit { stop() }
 
     func start() -> (ok: Bool, message: String) {
-        guard let found = Self.preferredDevice()?.id else {
+        route = Self.preferredDevice()
+        guard let found = route?.id else {
             return (false, "未检测到 IPRC1000 Mic 或 BlackHole 2ch")
         }
         device = found
         guard let rate = Self.nominalSampleRate(of: found), rate.isFinite,
-              rate >= 16000, rate <= 192000, Self.hasFloatOutput(found) else {
+              rate >= 16000, rate <= 192000, Self.hasFloatStream(found) else {
             return (false, "虚拟麦克风输出需为 16–192 kHz、32-bit Float PCM")
+        }
+        guard Self.hasFloatStream(found, scope: kAudioDevicePropertyScopeInput) else {
+            return (false, "设备已出现，但无法读取虚拟麦克风输入格式")
         }
         sampleRate = rate
         ring = FloatRingBuffer(capacity: Int(rate * 0.7))
@@ -173,7 +179,7 @@ final class BlackHoleOutput: @unchecked Sendable {
 
     var healthy: Bool {
         ioProcID != nil && ring.renderAge < 3 &&
-            Self.nominalSampleRate(of: device) == sampleRate && Self.hasFloatOutput(device)
+            Self.nominalSampleRate(of: device) == sampleRate && Self.hasFloatStream(device)
     }
 
     var queuedDuration: TimeInterval { Double(ring.pendingCount) / sampleRate }
@@ -182,10 +188,10 @@ final class BlackHoleOutput: @unchecked Sendable {
         ring.render(outputData)
     }
 
-    private static func hasFloatOutput(_ device: AudioDeviceID) -> Bool {
+    private static func hasFloatStream(_ device: AudioDeviceID, scope: AudioObjectPropertyScope = kAudioDevicePropertyScopeOutput) -> Bool {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamFormat,
-            mScope: kAudioDevicePropertyScopeOutput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var format = AudioStreamBasicDescription()

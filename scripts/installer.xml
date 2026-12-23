@@ -1,6 +1,8 @@
 <installer-gui-script minSpecVersion="2">
   <title>IPRC1000 Adapter</title>
   <welcome file="welcome.html" mime-type="text/html"/>
+  <readme file="mic.html" mime-type="text/html"/>
+  <conclusion file="done.html" mime-type="text/html"/>
   <options customize="always" hostArchitectures="arm64,x86_64" rootVolumeOnly="true"/>
   <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
   <allowed-os-versions><os-version min="14.0"/></allowed-os-versions>

@@ -11,6 +11,7 @@ import IOKit.hid
 final class AppModel: ObservableObject {
     let mappings = MappingStore()
     let update = SoftwareUpdate()
+    let permissionGuide = PermissionGuide()
 
     @Published var showSetup = !UserDefaults.standard.bool(forKey: "setupCompleted")
     @Published var listeningAllowed = false
@@ -30,7 +31,11 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var deviceSummary = "尚未检查配对"
-    @Published var micReady = false
+    enum MicPhase { case checking, missing, failed, ready }
+    @Published private(set) var micPhase: MicPhase = .checking
+    var micReady: Bool { micPhase == .ready }
+    var usingBlackHole: Bool { voice.outputRoute?.uid == "BlackHole2ch_UID" }
+    private var micCheck: Task<Void, Never>?
     @Published var driverVersion: String?
     @Published var authorizing = false
     @Published var audioCount = 0
@@ -354,8 +359,7 @@ final class AppModel: ObservableObject {
         voice.start()
         healthTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.deviceAudioEnabled, !self.stoppingAudio,
-                      self.inputProvider != .systemSpeech, !self.voice.outputHealthy else { return }
+                guard let self, self.micReady, !self.stoppingAudio, !self.voice.outputHealthy else { return }
                 self.audioDevicesChanged()
             }
         }
@@ -376,7 +380,6 @@ final class AppModel: ObservableObject {
         mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     private var healthTimer: Timer?
     private var devicesListener: AudioObjectPropertyListenerBlock?
-    private var outputDevice: AudioDeviceID?
 
     func prepareForSleep() {
         cancelGestures()
@@ -390,20 +393,20 @@ final class AppModel: ObservableObject {
         refreshMic()
         defer { resumeAudio = false; resumeInput = false }
         guard resumeAudio && deviceVoiceActive && permissionsReady,
-              inputProvider == .systemSpeech || micReady else { return }
+              inputProvider == .systemSpeech || voice.outputReady else { return }
         inputRequested = resumeInput
         deviceVoice.startAudio()
     }
 
     private func audioDevicesChanged() {
         let next = BlackHoleOutput.preferredDevice()?.id
-        guard !shuttingDown, !stoppingAudio, next != outputDevice || (next != nil && !voice.outputHealthy) else { return }
+        guard !shuttingDown, !stoppingAudio, next != voice.outputRoute?.id || (next != nil && micPhase != .checking && !voice.outputHealthy) else { return }
         if deviceAudioEnabled && inputProvider != .systemSpeech {
             let resume = inputRequested
             stopVoiceInput()
             refreshOutput()
-            if micReady && resume { enableTranscription() }
-            else if !micReady {
+            if voice.outputReady && resume { enableTranscription() }
+            else if !voice.outputReady {
                 stopDeviceAudio()
                 deviceVoiceStatus = "虚拟麦克风断开，已停止语音。连接后请重新开启。"
             }
@@ -413,8 +416,10 @@ final class AppModel: ObservableObject {
     private var shuttingDown = false
 
     func shutdown() {
+        permissionGuide.close()
         shuttingDown = true
         update.discard()
+        micCheck?.cancel()
         healthTimer?.invalidate()
         if let devicesListener {
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
@@ -437,7 +442,7 @@ final class AppModel: ObservableObject {
     func startDeviceVoice() {
         guard !authorizing, !stoppingAudio, !testingKeys else { return }
         guard permissionsReady else { showSetup = true; return }
-        if !deviceAudioEnabled { refreshMic() }
+        if !deviceAudioEnabled && inputProvider != .systemSpeech && !voice.outputHealthy { refreshMic() }
         if inputProvider != .systemSpeech && !voice.outputReady {
             cursorInputStatus = micStatus
             deviceVoiceStatus = "请先安装或修复虚拟麦克风"
@@ -583,19 +588,47 @@ final class AppModel: ObservableObject {
     }
 
     func refreshMic() {
-        guard !deviceAudioEnabled else { return }
+        guard !deviceAudioEnabled, !shuttingDown else { return }
         refreshOutput()
     }
 
-    private func refreshOutput() {
-        outputDevice = BlackHoleOutput.preferredDevice()?.id
-        let plist = URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL/IPRC1000Mic.driver/Contents/Info.plist")
-        driverVersion = (try? Data(contentsOf: plist)).flatMap {
+    private func refreshOutput(retry: Bool = true) {
+        micCheck?.cancel()
+        let driver = URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL/IPRC1000Mic.driver")
+        let installed = FileManager.default.fileExists(atPath: driver.path)
+        driverVersion = (try? Data(contentsOf: driver.appendingPathComponent("Contents/Info.plist"))).flatMap {
             try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
         }?["CFBundleShortVersionString"] as? String
-        micStatus = voice.refreshOutput()
-        micReady = voice.outputReady
-        if driverVersion != nil && !micReady { micStatus = "驱动已安装但无法使用。\(micStatus)" }
+        micPhase = .checking
+        micStatus = "正在检查虚拟麦克风…"
+        let result = voice.refreshOutput()
+        // AudioDeviceStart can succeed before Core Audio has delivered a single buffer.
+        micCheck = Task { [weak self] in
+            for _ in 0..<5 {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, let self else { return }
+                if self.voice.outputHealthy {
+                    self.micStatus = "\(result) · \(self.voice.outputRate) Hz"
+                    self.micPhase = .ready
+                    return
+                }
+                if !self.voice.outputReady { break }
+            }
+            guard let self, !Task.isCancelled else { return }
+            if retry && !self.deviceAudioEnabled && !self.shuttingDown {
+                self.refreshOutput(retry: false)
+                return
+            }
+            self.micPhase = installed || self.voice.outputRoute != nil ? .failed : .missing
+            if self.voice.outputReady {
+                self.micStatus = "虚拟麦克风未收到有效音频回调"
+                if self.deviceAudioEnabled && self.inputProvider != .systemSpeech { self.stopDeviceAudio() }
+            } else if installed && self.voice.outputRoute == nil {
+                self.micStatus = "驱动已安装，系统尚未识别 IPRC1000 Mic"
+            } else {
+                self.micStatus = result
+            }
+        }
     }
 
     func refreshPermissions() {
@@ -622,6 +655,7 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(true, forKey: "inputMonitoringPromptRequested")
             _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         } else { openPrivacy("ListenEvent") }
+        permissionGuide.show(.monitoring, model: self)
         refreshPermissions()
     }
 
@@ -630,10 +664,12 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(true, forKey: "accessibilityPromptRequested")
             _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         } else { openPrivacy("Accessibility") }
+        permissionGuide.show(.accessibility, model: self)
         refreshPermissions()
     }
 
     func openPrivacy(_ pane: String) {
+        permissionGuide.close()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)") {
             NSWorkspace.shared.open(url)
         }

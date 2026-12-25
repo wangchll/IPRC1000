@@ -32,6 +32,7 @@ if [[ -n "$update_key" ]]; then
         Sources/IPRC1000Adapter/UpdateSignature.swift -o "$work/sign-update"
     "$work/sign-update" public "$update_key" "$app/Contents/Resources/Update.pub"
 fi
+pkgbuild --nopayload --identifier local.iprc1000.finish.pkg --version "$version" --scripts scripts/finish-install "$work/finish.pkg"
 pkgbuild --nopayload --identifier local.iprc1000.uninstall --version "$version" --scripts scripts/uninstall "$out/IPRC1000-Uninstaller.pkg"
 cp "$out/IPRC1000-Uninstaller.pkg" "$app/Contents/Resources/"
 # Build Intel last because it replaces the two universal executables in the staging area.

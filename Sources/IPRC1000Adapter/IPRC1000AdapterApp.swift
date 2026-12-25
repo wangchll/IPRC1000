@@ -8,7 +8,8 @@ import UniformTypeIdentifiers
 @main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let model = AppModel()
+    private lazy var model = AppModel()
+    private var awaitingLaunchChoice = CommandLine.arguments.dropFirst().elementsEqual(["--installation-complete"])
     private var statusItem: NSStatusItem!
     private var settingsWindow: NSWindow?
     private let statusPopover = NSPopover()
@@ -77,6 +78,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if awaitingLaunchChoice {
+            let alert = NSAlert()
+            alert.messageText = "IPRC1000 Adapter 已安装"
+            alert.informativeText = "现在打开应用，或稍后从「应用程序」启动。关闭此窗口不会启用遥控器接管。"
+            alert.addButton(withTitle: "立即打开")
+            alert.addButton(withTitle: "关闭").keyEquivalent = "\u{1b}"
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                NSApp.terminate(nil)
+                return
+            }
+            awaitingLaunchChoice = false
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
             button.image = StatusIcon.make()
@@ -105,11 +119,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !awaitingLaunchChoice else { return false }
         showSettings(nil)
         return true
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { model.refreshPermissions() }
+    func applicationDidBecomeActive(_ notification: Notification) { if !awaitingLaunchChoice { model.refreshPermissions() } }
 
     @objc private func focusChanged() { model.cancelGestures() }
     @objc private func closingSettings() { model.permissionGuide.close(); model.testingKeys = false }
@@ -119,7 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        model.shutdown()
+        if !awaitingLaunchChoice { model.shutdown() }
     }
 
     @objc private func toggleStatusPopover(_ sender: Any?) {

@@ -654,7 +654,7 @@ final class AppModel: ObservableObject {
            !UserDefaults.standard.bool(forKey: "inputMonitoringPromptRequested") {
             UserDefaults.standard.set(true, forKey: "inputMonitoringPromptRequested")
             _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-        } else { openPrivacy("ListenEvent") }
+        } else { openPermissionPane(.monitoring); return }
         permissionGuide.show(.monitoring, model: self)
         refreshPermissions()
     }
@@ -663,9 +663,16 @@ final class AppModel: ObservableObject {
         if !UserDefaults.standard.bool(forKey: "accessibilityPromptRequested") {
             UserDefaults.standard.set(true, forKey: "accessibilityPromptRequested")
             _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        } else { openPrivacy("Accessibility") }
+        } else { openPermissionPane(.accessibility); return }
         permissionGuide.show(.accessibility, model: self)
         refreshPermissions()
+    }
+
+    func openPermissionPane(_ permission: GuidedPermission) {
+        refreshPermissions()
+        guard !permission.granted else { permissionGuide.close(); return }
+        openPrivacy(permission == .monitoring ? "ListenEvent" : "Accessibility")
+        permissionGuide.show(permission, model: self)
     }
 
     func openPrivacy(_ pane: String) {

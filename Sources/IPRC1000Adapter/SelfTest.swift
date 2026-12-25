@@ -14,12 +14,19 @@ enum SelfTest {
         let size = CGSize(width: 300, height: 320)
         for x in [0, 640] {
             let window = CGRect(x: x, y: 80, width: 800, height: 780)
-            let card = CGRect(origin: PermissionGuide.origin(beside: window, in: area, size: size), size: size)
+            let card = CGRect(origin: PermissionGuide.placement(.accessibility, beside: window, in: area, size: size).origin, size: size)
             check(area.contains(card) && !window.intersects(card), "permission guide beside settings", into: &failures)
         }
         let second = CGRect(x: -1024, y: -320, width: 1024, height: 720)
-        let fallback = PermissionGuide.origin(beside: second, in: second, size: size)
+        let fallback = PermissionGuide.placement(.accessibility, beside: second, in: second, size: size).origin
         check(second.contains(CGRect(origin: fallback, size: size)), "permission guide on compact display", into: &failures)
+        let below = PermissionGuide.placement(.monitoring, beside: area, in: area, size: size)
+        check(below.arrow == "arrow.up" && area.contains(CGRect(origin: below.origin, size: size)),
+              "input monitoring drag direction", into: &failures)
+        check(PermissionPhase.afterDrop(accepted: false, elapsed: .zero) == .retry &&
+              PermissionPhase.afterDrop(accepted: true, elapsed: .zero) == .checking &&
+              PermissionPhase.afterDrop(accepted: true, elapsed: .seconds(2)) == .waiting,
+              "drag acceptance never implies permission", into: &failures)
         var sockets: [Int32] = [-1, -1]
         if socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 {
             let capture = HCIVoiceInput()

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Offer the choice only for interactive installations on the startup volume.
+[ "$3" = / ] && [ -z "${COMMAND_LINE_INSTALL:-}" ] || exit 0
+uid=$(/usr/bin/stat -f %u /dev/console) || exit 0
+[ "$uid" -ge 501 ] || exit 0
+/usr/bin/pgrep -u "$uid" -x Installer >/dev/null || exit 0
+app="/Applications/IPRC1000 Adapter.app"
+[ -d "$app" ] && [ ! -L "$app" ] || exit 0
+# Run Launch Services as the desktop user. Failure to present the alert is non-fatal.
+/bin/launchctl asuser "$uid" /usr/bin/sudo -n -H -u "#$uid" /usr/bin/open "$app" --args --installation-complete ||
+    echo "请从应用程序打开 IPRC1000 Adapter。" >&2
+exit 0

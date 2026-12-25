@@ -34,3 +34,4 @@ if [ -d "$driver" ]; then
 fi
 /usr/sbin/pkgutil --forget local.iprc1000.app.pkg || true
 /usr/sbin/pkgutil --forget local.iprc1000.mic.pkg || true
+/usr/sbin/pkgutil --forget local.iprc1000.finish.pkg || true
